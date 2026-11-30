@@ -1203,7 +1203,7 @@ export function SettingsBookView({
               )}
               <button
                 type="button"
-                onClick={() => onUpdateSettings({ cameraZoom: 1.0, cameraTilt: 8 })}
+                onClick={() => onUpdateSettings({ cameraZoom: 1.0, cameraTilt: 0 })}
                 className="font-hand-patrick text-[11px] underline decoration-dotted underline-offset-2 opacity-75 hover:opacity-100"
               >
                 Reset camera
@@ -1900,10 +1900,12 @@ export function SettingsBookView({
       data-view-mode={effectiveMode}
     >
       <div
-        className="relative flex items-center justify-center transition-transform duration-300 ease-out will-change-transform"
+        className="relative flex items-center justify-center transition-transform duration-300 ease-out"
         style={{
-          transform: `perspective(2200px) rotateX(${tiltDeg}deg) translate3d(${camera.translateX}px, ${camera.translateY}px, 0) scale(${camera.effectiveScale})`,
-          transformStyle: 'preserve-3d',
+          transform:
+            tiltDeg > 0
+              ? `perspective(2200px) rotateX(${tiltDeg}deg) translate3d(${camera.translateX}px, ${camera.translateY}px, 0)`
+              : `translate(${camera.translateX}px, ${camera.translateY}px)`,
           filter: lightSpec.pageFilter,
         }}
       >
@@ -1913,6 +1915,7 @@ export function SettingsBookView({
             !settings.reducedTexture ? 'texture-cover-leather' : ''
           }`}
           style={{
+            zoom: camera.effectiveScale,
             width: `${metrics.outerSpreadWidth}px`,
             height: `${metrics.outerHeight}px`,
             padding: `${metrics.coverPadY}px ${metrics.coverPadX}px`,

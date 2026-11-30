@@ -79,7 +79,7 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   paperRuling: 'plain',
   bookSize: 'a5-notebook',
   cameraZoom: 1.0,
-  cameraTilt: 8,
+  cameraTilt: 0,
   writingHand: 'kalam',
   writingSize: 'natural',
   pageSpacing: 'natural',

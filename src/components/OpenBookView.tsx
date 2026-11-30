@@ -831,10 +831,12 @@ export function OpenBookView({
       {/* FIRST-PERSON CAMERA STAGE — tilts slightly like a real seated reader looking down at the book,
           and pans/zooms smoothly onto a single page WITHOUT ever cutting off or resizing the physical book! */}
       <div
-        className="relative flex items-center justify-center transition-transform duration-500 ease-out will-change-transform"
+        className="relative flex items-center justify-center transition-transform duration-500 ease-out"
         style={{
-          transform: `perspective(2200px) rotateX(${tiltDeg}deg) translate3d(${camera.translateX}px, ${camera.translateY}px, 0) scale(${camera.effectiveScale})`,
-          transformStyle: 'preserve-3d',
+          transform:
+            tiltDeg > 0
+              ? `perspective(2200px) rotateX(${tiltDeg}deg) translate3d(${camera.translateX}px, ${camera.translateY}px, 0)`
+              : `translate(${camera.translateX}px, ${camera.translateY}px)`,
           filter: lightSpec.pageFilter,
         }}
       >
@@ -844,6 +846,7 @@ export function OpenBookView({
             !settings.reducedTexture ? getCoverMaterialClass(volume.identity.coverMaterial) : ''
           }`}
           style={{
+            zoom: camera.effectiveScale,
             width: `${metrics.outerSpreadWidth}px`,
             height: `${metrics.outerHeight}px`,
             padding: `${metrics.coverPadY}px ${metrics.coverPadX}px`,
@@ -1264,7 +1267,7 @@ export function OpenBookView({
               type="button"
               onClick={() => {
                 setScrollY(0);
-                onUpdateSettings({ cameraZoom: 1.0, cameraTilt: 8 });
+                onUpdateSettings({ cameraZoom: 1.0, cameraTilt: 0 });
               }}
               className="text-[#6B5E50] underline decoration-dotted underline-offset-2 hover:text-[#241E18]"
             >
