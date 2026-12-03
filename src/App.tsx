@@ -5,8 +5,20 @@ import {
   type PendingCollectionPrompt,
 } from './components/ClosedTableView';
 import { OpenBookView } from './components/OpenBookView';
+import { ProfileModal } from './components/ProfileModal';
 import { ReadingEnvironment } from './components/ReadingEnvironment';
 import { SettingsBookView } from './components/SettingsBookView';
+import { ensureSession, getCurrentProfile, signOutAndResetGuest } from './lib/auth';
+import {
+  cancelPendingSyncs,
+  deleteCloudVolume,
+  mergeVolumesLWW,
+  pushSettingsDebounced,
+  pushVolumeDebounced,
+  syncAll,
+  uploadSourceFiles,
+} from './lib/cloudSync';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
   filterTextFiles,
   getFolderNameFromFiles,
@@ -20,6 +32,7 @@ import {
   getFirstReadablePageIndex,
   paginateBook,
   resolveCueToPageAndBlock,
+  resolvePageIndexForVolume,
   shouldAskToBindTogether,
   type ParsedSourceDoc,
 } from './lib/parser';
@@ -53,6 +66,8 @@ import type {
   BookVolume,
   HighlightKind,
   ReaderSettings,
+  SyncStatus,
+  UserProfile,
 } from './types/book';
 
 type AppView = 'table' | 'binding' | 'reading' | 'settings-book';
@@ -61,6 +76,7 @@ interface BindingJob {
   volumes: BookVolume[];
   primary: BookVolume;
   fileCount: number;
+  rawFiles?: File[];
 }
 
 export default function App() {
@@ -78,6 +94,21 @@ export default function App() {
   const [resumeBlockId, setResumeBlockId] = useState<string | null>(null);
   const [clockTick, setClockTick] = useState(() => Date.now());
   const [bindNotice, setBindNotice] = useState<string | null>(null);
+
+  // Cloud sync & account state
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const profileRef = useRef<UserProfile | null>(null);
+  profileRef.current = profile;
+  const volumesRef = useRef<BookVolume[]>(volumes);
+  volumesRef.current = volumes;
+  const settingsRef = useRef<ReaderSettings>(settings);
+  settingsRef.current = settings;
+  const viewRef = useRef<AppView>(view);
+  viewRef.current = view;
 
   // Read-aloud state
   const [isReadingAloud, setIsReadingAloud] = useState(false);
@@ -100,6 +131,82 @@ export default function App() {
   const queueRef = useRef<{ blockId: string; sentenceIndex: number; text: string }[]>([]);
   const currentSpeakNextRef = useRef<(() => void) | null>(null);
   const pageTurnTimerRef = useRef<number | null>(null);
+  const startSpeakingTimerRef = useRef<number | null>(null);
+  const toggleReadAloudTimerRef = useRef<number | null>(null);
+  const bindNoticeTimerRef = useRef<number | null>(null);
+  const activeAudioUrlRef = useRef<string | null>(null);
+
+  const revokeActiveAudioUrl = useCallback(() => {
+    if (activeAudioUrlRef.current) {
+      URL.revokeObjectURL(activeAudioUrlRef.current);
+      activeAudioUrlRef.current = null;
+    }
+  }, []);
+
+  const showBindNotice = useCallback((message: string, durationMs = 3500) => {
+    if (bindNoticeTimerRef.current) {
+      clearTimeout(bindNoticeTimerRef.current);
+      bindNoticeTimerRef.current = null;
+    }
+    setBindNotice(message);
+    bindNoticeTimerRef.current = window.setTimeout(() => {
+      bindNoticeTimerRef.current = null;
+      setBindNotice(null);
+    }, durationMs);
+  }, []);
+
+  const handleSyncError = useCallback((err: unknown) => {
+    setSyncStatus('error');
+    setSyncError(err instanceof Error ? err.message : 'Cloud sync failed.');
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pageTurnTimerRef.current) clearTimeout(pageTurnTimerRef.current);
+      if (startSpeakingTimerRef.current) clearTimeout(startSpeakingTimerRef.current);
+      if (toggleReadAloudTimerRef.current) clearTimeout(toggleReadAloudTimerRef.current);
+      if (bindNoticeTimerRef.current) clearTimeout(bindNoticeTimerRef.current);
+      revokeActiveAudioUrl();
+    };
+  }, [revokeActiveAudioUrl]);
+
+  const runCloudSync = useCallback(
+    async (
+      targetProfile: UserProfile,
+      localVolumes: BookVolume[],
+      localSettings: ReaderSettings
+    ) => {
+      if (!isSupabaseConfigured()) return;
+      setSyncStatus('syncing');
+      setSyncError(null);
+      try {
+        const merged = await syncAll(targetProfile.id, localVolumes, localSettings);
+        const finalVolumes =
+          volumesRef.current.length > 0
+            ? mergeVolumesLWW(volumesRef.current, merged.volumes).merged
+            : merged.volumes;
+        for (const v of finalVolumes) {
+          await saveVolume(v);
+        }
+        setVolumes(finalVolumes);
+        setSettings(merged.settings);
+        saveSettings(merged.settings);
+
+        const freshProfile = await getCurrentProfile();
+        if (freshProfile) {
+          setProfile(freshProfile);
+          profileRef.current = freshProfile;
+        }
+        setSyncStatus('synced');
+        setLastSyncedAt(Date.now());
+      } catch (err) {
+        const offline = typeof navigator !== 'undefined' && !navigator.onLine;
+        setSyncStatus(offline ? 'offline' : 'error');
+        setSyncError(err instanceof Error ? err.message : 'Cloud sync failed.');
+      }
+    },
+    []
+  );
 
   // Load persisted volumes (or seed quiet starter volumes on first visit)
   useEffect(() => {
@@ -134,10 +241,44 @@ export default function App() {
         setActiveBookId(matchedActive.id);
         setHasOpenedAnyBook(true);
       }
+
+      if (isSupabaseConfigured()) {
+        const sessionProfile = await ensureSession();
+        if (cancelled) return;
+        if (sessionProfile) {
+          setProfile(sessionProfile);
+          profileRef.current = sessionProfile;
+          const latestVolumes =
+            volumesRef.current.length > 0 ? volumesRef.current : initialVolumes;
+          await runCloudSync(sessionProfile, latestVolumes, settingsRef.current);
+        } else {
+          setSyncStatus(
+            typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error'
+          );
+        }
+      }
     })();
 
     return () => {
       cancelled = true;
+    };
+  }, [runCloudSync]);
+
+  // Keep profile state aligned with Supabase token refreshes & auth events
+  useEffect(() => {
+    if (!isSupabaseConfigured() || !supabase) return;
+    const { data } = supabase.auth.onAuthStateChange((event, session) => {
+      if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && session?.user) {
+        void getCurrentProfile().then((fresh) => {
+          if (fresh) {
+            setProfile(fresh);
+            profileRef.current = fresh;
+          }
+        });
+      }
+    });
+    return () => {
+      data.subscription.unsubscribe();
     };
   }, []);
 
@@ -153,9 +294,12 @@ export default function App() {
     setSettings((prev) => {
       const next = sanitizeSettings({ ...prev, ...patch });
       saveSettings(next);
+      if (profileRef.current && isSupabaseConfigured()) {
+        pushSettingsDebounced(profileRef.current.id, next, handleSyncError);
+      }
       return next;
     });
-  }, []);
+  }, [handleSyncError]);
 
   const activeVolume = useMemo(
     () => volumes.find((v) => v.id === activeBookId) || null,
@@ -212,19 +356,27 @@ export default function App() {
     return paginateBook(activeVolume, paginationConfig);
   }, [activeVolume, paginationConfig]);
 
+  const resolvedPageIndex = useMemo(() => {
+    if (!activeVolume) return 0;
+    return resolvePageIndexForVolume(paginatedPages, activeVolume);
+  }, [paginatedPages, activeVolume]);
+
   const persistActiveVolumeUpdate = useCallback(
     (updater: (vol: BookVolume) => BookVolume) => {
       if (!activeBookId) return;
       setVolumes((prev) =>
         prev.map((vol) => {
           if (vol.id !== activeBookId) return vol;
-          const updated = updater(vol);
+          const updated: BookVolume = { ...updater(vol), updatedAt: Date.now() };
           saveVolume(updated);
+          if (profileRef.current && isSupabaseConfigured()) {
+            pushVolumeDebounced(profileRef.current.id, updated, handleSyncError);
+          }
           return updated;
         })
       );
     },
-    [activeBookId]
+    [activeBookId, handleSyncError]
   );
 
   // Stop speech cleanly whenever closing book or leaving reading view
@@ -234,7 +386,16 @@ export default function App() {
       clearTimeout(pageTurnTimerRef.current);
       pageTurnTimerRef.current = null;
     }
+    if (startSpeakingTimerRef.current) {
+      clearTimeout(startSpeakingTimerRef.current);
+      startSpeakingTimerRef.current = null;
+    }
+    if (toggleReadAloudTimerRef.current) {
+      clearTimeout(toggleReadAloudTimerRef.current);
+      toggleReadAloudTimerRef.current = null;
+    }
     stopSpeaking();
+    revokeActiveAudioUrl();
     recordedPlaybackRef.current = null;
     currentSpeakNextRef.current = null;
     queueCursorRef.current = 0;
@@ -242,7 +403,7 @@ export default function App() {
     setIsReadingAloud(false);
     setIsSpeechPaused(false);
     setActiveSpeechCue(null);
-  }, []);
+  }, [revokeActiveAudioUrl]);
 
   const openVolume = useCallback(
     (volumeId: string) => {
@@ -257,6 +418,9 @@ export default function App() {
       };
       setVolumes((prev) => prev.map((v) => (v.id === volumeId ? updated : v)));
       saveVolume(updated);
+      if (profileRef.current && isSupabaseConfigured()) {
+        pushVolumeDebounced(profileRef.current.id, updated, handleSyncError);
+      }
       saveLastActiveBookId(volumeId);
 
       setActiveBookId(volumeId);
@@ -265,7 +429,7 @@ export default function App() {
       setResumeBlockId(updated.lastBlockId || null);
       setView('reading');
     },
-    [volumes, stopAllSpeech]
+    [volumes, stopAllSpeech, handleSyncError]
   );
 
   const openSettingsBook = useCallback(
@@ -286,7 +450,12 @@ export default function App() {
   }, [stopAllSpeech]);
 
   const startBindingDocs = useCallback(
-    (docs: ParsedSourceDoc[], combineTogether: boolean, customTitle?: string) => {
+    (
+      docs: ParsedSourceDoc[],
+      combineTogether: boolean,
+      customTitle?: string,
+      rawFiles?: File[]
+    ) => {
       if (docs.length === 0) return;
       stopAllSpeech();
 
@@ -299,6 +468,7 @@ export default function App() {
         volumes: createdVolumes,
         primary,
         fileCount: docs.length,
+        rawFiles,
       });
       setView('binding');
     },
@@ -307,20 +477,62 @@ export default function App() {
 
   const finishBindingAnimation = useCallback(async () => {
     if (!bindingJob) return;
-    const { volumes: created, primary } = bindingJob;
+    const { volumes: created, rawFiles } = bindingJob;
 
-    // Position the freshly bound volume at its first readable page
-    const pages = paginateBook(primary, paginationConfig);
-    const firstReadable = getFirstReadablePageIndex(pages);
-    const readyPrimary: BookVolume = {
-      ...primary,
-      lastPageIndex: firstReadable,
-      lastBlockId: pages[firstReadable]?.blocks?.[0]?.id,
-    };
-    const finalCreated = created.map((v, i) => (i === 0 ? readyPrimary : v));
+    // Position every freshly bound volume at its first readable content page
+    const finalCreated: BookVolume[] = created.map((v) => {
+      const pages = paginateBook(v, paginationConfig);
+      const firstReadable = getFirstReadablePageIndex(pages);
+      return {
+        ...v,
+        lastPageIndex: firstReadable,
+        lastBlockId: pages[firstReadable]?.blocks?.[0]?.id,
+      };
+    });
+    const readyPrimary = finalCreated[0];
 
     for (const v of finalCreated) {
       await saveVolume(v);
+      if (profileRef.current && isSupabaseConfigured()) {
+        const userId = profileRef.current.id;
+        pushVolumeDebounced(userId, v, handleSyncError);
+
+        if (rawFiles && rawFiles.length > 0) {
+          const matchingFiles =
+            finalCreated.length === 1
+              ? rawFiles
+              : rawFiles.filter((f) => v.sourceFiles.some((sf) => sf.name === f.name));
+
+          if (matchingFiles.length > 0) {
+            uploadSourceFiles(userId, v.id, matchingFiles)
+              .then(async (uploaded) => {
+                if (Object.keys(uploaded).length === 0) return;
+                setVolumes((prev) =>
+                  prev.map((item) => {
+                    if (item.id !== v.id) return item;
+                    const updatedVol: BookVolume = {
+                      ...item,
+                      sourceFiles: item.sourceFiles.map((sf) =>
+                        uploaded[sf.name] ? { ...sf, storagePath: uploaded[sf.name] } : sf
+                      ),
+                    };
+                    void saveVolume(updatedVol);
+                    pushVolumeDebounced(userId, updatedVol, handleSyncError);
+                    return updatedVol;
+                  })
+                );
+                const refreshed = await getCurrentProfile();
+                if (refreshed) {
+                  setProfile(refreshed);
+                  profileRef.current = refreshed;
+                }
+              })
+              .catch((err) => {
+                console.error('Failed to upload source files:', err);
+              });
+          }
+        }
+      }
     }
 
     setVolumes((prev) => [...finalCreated, ...prev]);
@@ -330,7 +542,7 @@ export default function App() {
     setResumeBlockId(readyPrimary.lastBlockId || null);
     setBindingJob(null);
     setView('reading');
-  }, [bindingJob, paginationConfig]);
+  }, [bindingJob, paginationConfig, handleSyncError]);
 
   const handleIncomingFiles = useCallback(
     async (rawFiles: File[], folderName?: string) => {
@@ -348,44 +560,44 @@ export default function App() {
 
       const docs = await readDroppedFilesLocally(filesToProcess);
       if (docs.length === 0) {
-        setBindNotice(
+        showBindNotice(
           isFolderImport
             ? 'No readable text files (.txt, .md) found in that folder.'
-            : 'Please drop a TXT, Markdown, PDF, EPUB, or ZIP file to bind.'
+            : 'Please drop a TXT, Markdown, PDF, EPUB, or ZIP file to bind.',
+          4000
         );
-        window.setTimeout(() => setBindNotice(null), 4000);
         return;
       }
 
       if (isFolderImport) {
         // Automatically bind all text files in the folder together as chapters of the book
         const bookTitle = inferredFolderName === 'Selected Chapters' ? undefined : inferredFolderName;
-        startBindingDocs(docs, true, bookTitle);
+        startBindingDocs(docs, true, bookTitle, filesToProcess);
         return;
       }
 
       const mode = shouldAskToBindTogether(docs.map((d) => ({ name: d.fileName })));
       if (mode === 'single') {
-        startBindingDocs(docs, true);
+        startBindingDocs(docs, true, undefined, filesToProcess);
       } else if (mode === 'auto-collect') {
-        startBindingDocs(docs, true);
+        startBindingDocs(docs, true, undefined, filesToProcess);
       } else {
         setView('table');
         setPendingPrompt({
           fileNames: docs.map((d) => d.fileName),
           onBindTogether: () => {
             setPendingPrompt(null);
-            startBindingDocs(docs, true);
+            startBindingDocs(docs, true, undefined, filesToProcess);
           },
           onKeepSeparate: () => {
             setPendingPrompt(null);
-            startBindingDocs(docs, false);
+            startBindingDocs(docs, false, undefined, filesToProcess);
           },
           onCancel: () => setPendingPrompt(null),
         });
       }
     },
-    [startBindingDocs]
+    [startBindingDocs, showBindNotice]
   );
 
   const handleBindSampleManuscript = useCallback(() => {
@@ -525,6 +737,11 @@ export default function App() {
     async (id: string) => {
       stopAllSpeech();
       await removeVolume(id);
+      if (profileRef.current && isSupabaseConfigured()) {
+        deleteCloudVolume(profileRef.current.id, id).catch((err) => {
+          console.error('Failed to delete cloud volume:', err);
+        });
+      }
       setVolumes((prev) => {
         const next = prev.filter((v) => v.id !== id);
         if (activeBookId === id) {
@@ -542,12 +759,69 @@ export default function App() {
 
   const handleEmptyReadingRoom = useCallback(async () => {
     stopAllSpeech();
+    if (profileRef.current && isSupabaseConfigured()) {
+      const userId = profileRef.current.id;
+      await Promise.all(
+        volumes.map((v) =>
+          deleteCloudVolume(userId, v.id).catch((err) => {
+            console.error('Failed to delete cloud volume:', err);
+          })
+        )
+      );
+    }
     await clearAllVolumes();
     setVolumes([]);
     setActiveBookId(null);
     setHasOpenedAnyBook(false);
     setView('table');
-  }, [stopAllSpeech]);
+  }, [stopAllSpeech, volumes]);
+
+  const handleAuthSuccess = useCallback(
+    async (newProfile: UserProfile) => {
+      cancelPendingSyncs();
+      const isUpgradingFromGuest = !profileRef.current || profileRef.current.isGuest;
+      let localVolumesForSync = volumesRef.current;
+      if (!isUpgradingFromGuest) {
+        await clearAllVolumes();
+        localVolumesForSync = [];
+        setVolumes([]);
+        setActiveBookId(null);
+        setHasOpenedAnyBook(false);
+        saveLastActiveBookId(null);
+        setView('table');
+      }
+      setProfile(newProfile);
+      profileRef.current = newProfile;
+      await runCloudSync(newProfile, localVolumesForSync, settingsRef.current);
+    },
+    [runCloudSync]
+  );
+
+  const handleSyncNow = useCallback(async () => {
+    if (!profileRef.current) return;
+    await runCloudSync(profileRef.current, volumesRef.current, settingsRef.current);
+  }, [runCloudSync]);
+
+  const handleSignOut = useCallback(async () => {
+    stopAllSpeech();
+    cancelPendingSyncs();
+    await clearAllVolumes();
+    setVolumes([]);
+    setActiveBookId(null);
+    setHasOpenedAnyBook(false);
+    saveLastActiveBookId(null);
+    setView('table');
+
+    const guestProfile = await signOutAndResetGuest();
+    setProfile(guestProfile);
+    profileRef.current = guestProfile;
+    if (guestProfile) {
+      await runCloudSync(guestProfile, [], settingsRef.current);
+    } else {
+      setSyncStatus('idle');
+      setLastSyncedAt(null);
+    }
+  }, [runCloudSync, stopAllSpeech]);
 
   // Read-aloud driver: speaks sentences on the current spread and turns pages automatically
   const startSpeakingFromPage = useCallback(
@@ -690,7 +964,7 @@ export default function App() {
         const resolved = resolveCueToPageAndBlock(paginatedPages, targetCue);
         if (resolved) {
           setActiveSpeechCue({ blockId: resolved.blockId, sentenceIndex: resolved.sentenceIndex });
-          const curPage = activeVolume?.lastPageIndex ?? 0;
+          const curPage = resolvedPageIndex;
           const isVisible =
             settings.pageMode === 'two-page'
               ? resolved.pageIndex === curPage || resolved.pageIndex === curPage + 1
@@ -726,20 +1000,34 @@ export default function App() {
   );
 
   const handlePlayRecordedChapter = useCallback(
-    async (sectionIndex: number, startFromPageIndex?: number) => {
+    async (
+      sectionIndex: number,
+      startFromPageIndex?: number,
+      preloadedChapterFile?: NonNullable<Awaited<ReturnType<typeof getChapterAudioFile>>>
+    ) => {
       if (!activeVolume) return;
       unlockAudioOnUserGesture();
       stopAllSpeech();
 
-      const chapterFile = await getChapterAudioFile(
-        activeVolume.title,
-        sectionIndex,
-        undefined,
-        activeVolume.id
-      );
+      const expectedSession = speechSessionRef.current;
+      const chapterFile =
+        preloadedChapterFile ??
+        (await getChapterAudioFile(
+          activeVolume.title,
+          sectionIndex,
+          undefined,
+          activeVolume.id
+        ));
+
+      if (speechSessionRef.current !== expectedSession || viewRef.current !== 'reading') {
+        if (chapterFile?.url) {
+          URL.revokeObjectURL(chapterFile.url);
+        }
+        return;
+      }
+
       if (!chapterFile) {
-        setBindNotice('Audio file not found on disk. Please re-record chapter.');
-        setTimeout(() => setBindNotice(null), 3500);
+        showBindNotice('Audio file not found on disk. Please re-record chapter.', 3500);
         return;
       }
 
@@ -748,6 +1036,8 @@ export default function App() {
         pageTurnTimerRef.current = null;
       }
       const sessionId = ++speechSessionRef.current;
+      revokeActiveAudioUrl();
+      activeAudioUrlRef.current = chapterFile.url;
       const audio = getPersistentAudio() || new Audio();
       audio.src = chapterFile.url;
       audio.playbackRate = settings.ttsSpeed || 1.0;
@@ -801,7 +1091,7 @@ export default function App() {
             setActiveSpeechCue({ blockId: resolved.blockId, sentenceIndex: resolved.sentenceIndex });
 
             // Auto-turn page if cue is on another page
-            const curPage = activeVolume?.lastPageIndex ?? 0;
+            const curPage = resolvedPageIndex;
             const isVisible =
               settings.pageMode === 'two-page'
                 ? resolved.pageIndex === curPage || resolved.pageIndex === curPage + 1
@@ -816,6 +1106,9 @@ export default function App() {
       };
 
       audio.onended = () => {
+        if (activeAudioUrlRef.current === chapterFile.url) {
+          revokeActiveAudioUrl();
+        }
         if (speechSessionRef.current === sessionId) {
           recordedPlaybackRef.current = null;
           setActiveSpeechCue(null);
@@ -825,6 +1118,9 @@ export default function App() {
       };
 
       audio.onerror = () => {
+        if (activeAudioUrlRef.current === chapterFile.url) {
+          revokeActiveAudioUrl();
+        }
         if (speechSessionRef.current === sessionId) {
           recordedPlaybackRef.current = null;
           setActiveSpeechCue(null);
@@ -837,7 +1133,7 @@ export default function App() {
       setIsReadingAloud(true);
       setIsSpeechPaused(false);
     },
-    [activeVolume, paginatedPages, settings.pageMode, settings.ttsSpeed, handleChangePageIndex, stopAllSpeech, handleSkipSentence]
+    [activeVolume, paginatedPages, settings.pageMode, settings.ttsSpeed, handleChangePageIndex, stopAllSpeech, handleSkipSentence, revokeActiveAudioUrl, showBindNotice]
   );
 
   const handleRecordChapterToFile = useCallback(
@@ -871,14 +1167,12 @@ export default function App() {
           } else if (progress.status === 'done') {
             setRecordingSectionIndex(null);
             setRecordingProgressText(null);
-            setBindNotice(`Saved ${progress.chapterTitle} MP3 to disk!`);
-            setTimeout(() => setBindNotice(null), 3500);
+            showBindNotice(`Saved ${progress.chapterTitle} MP3 to disk!`, 3500);
             listSavedChapterAudioFiles(activeVolume.title, activeVolume.id).then(setSavedChapterIndices);
           } else if (progress.status === 'error') {
             setRecordingSectionIndex(null);
             setRecordingProgressText(null);
-            setBindNotice(`Error recording: ${progress.errorMessage}`);
-            setTimeout(() => setBindNotice(null), 6000);
+            showBindNotice(`Error recording: ${progress.errorMessage}`, 6000);
           }
         }
       );
@@ -888,7 +1182,7 @@ export default function App() {
         await handlePlayRecordedChapter(sectionIndex);
       }
     },
-    [activeVolume, settings, stopAllSpeech, handlePlayRecordedChapter]
+    [activeVolume, settings, stopAllSpeech, handlePlayRecordedChapter, showBindNotice]
   );
 
   const handleStartSpeakingFromPage = useCallback(
@@ -897,10 +1191,12 @@ export default function App() {
       if (!activeVolume) return;
       const targetIdx = clampSpreadStart(pageIndex, paginatedPages.length, settings.pageMode);
       setView('reading');
+      viewRef.current = 'reading';
       handleChangePageIndex(targetIdx);
 
       const targetPage = paginatedPages[pageIndex];
       const sectionIdx = targetPage?.sectionIndex ?? 0;
+      const expectedSession = speechSessionRef.current;
 
       // Check if full single chapter MP3 file exists on disk
       const storedFile = await getChapterAudioFile(
@@ -909,18 +1205,32 @@ export default function App() {
         undefined,
         activeVolume.id
       );
-      if (storedFile) {
-        setBindNotice(`Playing ${storedFile.file.name} from disk`);
-        setTimeout(() => setBindNotice(null), 3000);
-        await handlePlayRecordedChapter(sectionIdx, targetIdx);
+
+      if (speechSessionRef.current !== expectedSession || viewRef.current !== 'reading') {
+        if (storedFile?.url) {
+          URL.revokeObjectURL(storedFile.url);
+        }
         return;
       }
 
-      window.setTimeout(() => {
-        startSpeakingFromPage(targetIdx);
+      if (storedFile) {
+        const audioName = 'name' in storedFile.file ? storedFile.file.name : 'chapter audio';
+        showBindNotice(`Playing ${audioName} from disk`, 3000);
+        await handlePlayRecordedChapter(sectionIdx, targetIdx, storedFile);
+        return;
+      }
+
+      if (startSpeakingTimerRef.current) {
+        clearTimeout(startSpeakingTimerRef.current);
+      }
+      startSpeakingTimerRef.current = window.setTimeout(() => {
+        startSpeakingTimerRef.current = null;
+        if (speechSessionRef.current === expectedSession && viewRef.current === 'reading') {
+          startSpeakingFromPage(targetIdx);
+        }
       }, 150);
     },
-    [activeVolume, paginatedPages, settings.pageMode, handleChangePageIndex, handlePlayRecordedChapter, startSpeakingFromPage]
+    [activeVolume, paginatedPages, settings.pageMode, handleChangePageIndex, handlePlayRecordedChapter, startSpeakingFromPage, showBindNotice]
   );
 
   const handleToggleReadAloud = useCallback(() => {
@@ -937,12 +1247,19 @@ export default function App() {
     }
     if (!activeVolume) return;
     const startIdx = clampSpreadStart(
-      activeVolume.lastPageIndex,
+      resolvedPageIndex,
       paginatedPages.length,
       settings.pageMode
     );
     setView('reading');
-    window.setTimeout(() => handleStartSpeakingFromPage(startIdx), 120);
+    viewRef.current = 'reading';
+    if (toggleReadAloudTimerRef.current) {
+      clearTimeout(toggleReadAloudTimerRef.current);
+    }
+    toggleReadAloudTimerRef.current = window.setTimeout(() => {
+      toggleReadAloudTimerRef.current = null;
+      handleStartSpeakingFromPage(startIdx);
+    }, 120);
   }, [
     isReadingAloud,
     isSpeechPaused,
@@ -965,7 +1282,7 @@ export default function App() {
 
   // Allow pressing S from the table view to open the separate Settings Book directly
   useEffect(() => {
-    if (view !== 'table') return;
+    if (view !== 'table' || profileModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isEditable =
@@ -977,7 +1294,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [view, openSettingsBook]);
+  }, [view, profileModalOpen, openSettingsBook]);
 
   return (
     <ReadingEnvironment
@@ -1023,6 +1340,10 @@ export default function App() {
           onBindSampleManuscript={handleBindSampleManuscript}
           onOpenVolume={(id) => openVolume(id)}
           onOpenSettingsBook={() => openSettingsBook('table', false)}
+          profile={profile}
+          syncStatus={syncStatus}
+          onOpenProfile={() => setProfileModalOpen(true)}
+          shortcutsDisabled={profileModalOpen}
         />
       )}
 
@@ -1030,7 +1351,7 @@ export default function App() {
         <OpenBookView
           volume={activeVolume}
           pages={paginatedPages}
-          currentPageIndex={activeVolume.lastPageIndex}
+          currentPageIndex={resolvedPageIndex}
           totalVolumesCount={volumes.length}
           settings={settings}
           effectiveLighting={effectiveLighting}
@@ -1063,6 +1384,10 @@ export default function App() {
           onPauseResumeSpeech={handlePauseResumeSpeech}
           onStopSpeech={stopAllSpeech}
           onDisableRestReminder={() => updateSettings({ restReminderEnabled: false })}
+          profile={profile}
+          syncStatus={syncStatus}
+          onOpenProfile={() => setProfileModalOpen(true)}
+          shortcutsDisabled={profileModalOpen}
         />
       )}
 
@@ -1096,8 +1421,21 @@ export default function App() {
             setView(settingsReturnView === 'reading' && activeVolume ? 'reading' : 'table');
           }}
           onCloseAllToTable={closeBook}
+          shortcutsDisabled={profileModalOpen}
         />
       )}
+
+      <ProfileModal
+        isOpen={profileModalOpen}
+        onClose={() => setProfileModalOpen(false)}
+        profile={profile}
+        syncStatus={syncStatus}
+        lastSyncedAt={lastSyncedAt}
+        syncError={syncError}
+        onAuthSuccess={handleAuthSuccess}
+        onSyncNow={handleSyncNow}
+        onSignOut={handleSignOut}
+      />
     </ReadingEnvironment>
   );
 }

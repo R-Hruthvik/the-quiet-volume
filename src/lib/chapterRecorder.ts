@@ -5,8 +5,8 @@
  * and saves it directly to the user-selected folder on disk.
  */
 
-import type { BookVolume, ReaderSettings, TTSProvider } from '../types/book';
-import { splitIntoSentences } from './tts';
+import type { BookVolume, ReaderSettings } from '../types/book';
+import { getProviderMaxChunkLength, getTtsRequestHeaders, splitIntoSentences } from './tts';
 import {
   ChapterAudioCue,
   ChapterAudioMetadata,
@@ -14,6 +14,8 @@ import {
   saveChapterAudioFile,
 } from './fileSystemStorage';
 import { saveChapterAudio } from './storage';
+
+export { getProviderMaxChunkLength };
 
 export interface ChapterRecordingProgress {
   chapterIndex: number;
@@ -23,24 +25,6 @@ export interface ChapterRecordingProgress {
   percent: number;
   status: 'slicing' | 'recording' | 'stitching' | 'saving' | 'done' | 'error';
   errorMessage?: string;
-}
-
-export function getProviderMaxChunkLength(provider?: TTSProvider): number {
-  switch (provider) {
-    case 'groq':
-      return 180; // Groq Orpheus hard limit is 200 chars
-    case 'deepgram':
-      return 1800; // Deepgram Aura optimal prose limit under 2,000
-    case 'fish':
-      // Fish Audio has a strict 50 requests/day free tier quota.
-      // 2,500 chars strikes the optimal balance: stays within streaming timeout while minimizing request consumption.
-      return 2500;
-    case 'elevenlabs':
-      // ElevenLabs Turbo models support generous context
-      return 3500;
-    default:
-      return 1800;
-  }
 }
 
 async function fetchWithRetry(
@@ -92,6 +76,44 @@ async function getAudioBlobDuration(blob: Blob): Promise<number> {
   });
 }
 
+function packSentenceUnits<T extends { text: string }>(
+  units: T[],
+  maxChunkLength: number,
+  cloneWithText: (unit: T, text: string) => T
+): { text: string; items: T[] }[] {
+  const expanded: T[] = [];
+  for (const unit of units) {
+    const trimmed = unit.text.trim();
+    if (!trimmed) continue;
+    if (trimmed.length > maxChunkLength) {
+      for (const sub of subdivideOversizedSentence(trimmed, maxChunkLength)) {
+        expanded.push(cloneWithText(unit, sub));
+      }
+    } else {
+      expanded.push(cloneWithText(unit, trimmed));
+    }
+  }
+
+  const chunks: { text: string; items: T[] }[] = [];
+  let curText = '';
+  let curItems: T[] = [];
+
+  for (const item of expanded) {
+    if (curText && curText.length + 1 + item.text.length > maxChunkLength) {
+      chunks.push({ text: curText, items: curItems });
+      curText = item.text;
+      curItems = [item];
+    } else {
+      curText = curText ? `${curText} ${item.text}` : item.text;
+      curItems.push(item);
+    }
+  }
+  if (curText) {
+    chunks.push({ text: curText, items: curItems });
+  }
+  return chunks;
+}
+
 /**
  * Cleanly breaks chapter text into natural chunks at paragraph or sentence boundaries
  * without ever cutting words, dialogue, or sentences in half.
@@ -106,29 +128,26 @@ export function sliceTextIntoNaturalChunks(fullText: string, maxChunkLength: num
   let currentBuffer = '';
 
   for (const para of paragraphs) {
-    // If the paragraph itself fits in the remaining space of current chunk:
-    if ((currentBuffer ? currentBuffer.length + 1 + para.length : para.length) <= maxChunkLength) {
+    if ((currentBuffer ? currentBuffer.length + 2 + para.length : para.length) <= maxChunkLength) {
       currentBuffer = currentBuffer ? `${currentBuffer}\n\n${para}` : para;
     } else {
-      // If current buffer already has text, flush it first
       if (currentBuffer) {
         chunks.push(currentBuffer);
         currentBuffer = '';
       }
 
-      // If single paragraph exceeds maxChunkLength, split it by sentences
       if (para.length > maxChunkLength) {
-        const sentences = splitIntoSentences(para);
-        let sentenceBuffer = '';
-        for (const s of sentences) {
-          if ((sentenceBuffer ? sentenceBuffer.length + 1 + s.length : s.length) <= maxChunkLength) {
-            sentenceBuffer = sentenceBuffer ? `${sentenceBuffer} ${s}` : s;
-          } else {
-            if (sentenceBuffer) chunks.push(sentenceBuffer);
-            sentenceBuffer = s;
-          }
+        const packed = packSentenceUnits(
+          splitIntoSentences(para).map((text) => ({ text })),
+          maxChunkLength,
+          (_u, text) => ({ text })
+        );
+        for (let i = 0; i < packed.length - 1; i++) {
+          chunks.push(packed[i].text);
         }
-        if (sentenceBuffer) currentBuffer = sentenceBuffer;
+        if (packed.length > 0) {
+          currentBuffer = packed[packed.length - 1].text;
+        }
       } else {
         currentBuffer = para;
       }
@@ -238,25 +257,21 @@ export async function recordChapterAudio(
   const voice = settings.ttsVoice || 'aura-asteria-en';
   const maxChunkLength = getProviderMaxChunkLength(provider);
 
-  const allSentences: { blockId: string; sentenceIndex: number; text: string }[] = [];
+  const rawSentences: { blockId: string; sentenceIndex: number; text: string }[] = [];
   for (const block of sectionBlocks) {
     const sList = splitIntoSentences(block.text);
     sList.forEach((st, sIdx) => {
       const trimmed = st.trim();
       if (trimmed) {
-        if (trimmed.length > maxChunkLength) {
-          const subList = subdivideOversizedSentence(trimmed, maxChunkLength);
-          subList.forEach((sub) => {
-            allSentences.push({ blockId: block.id, sentenceIndex: sIdx, text: sub });
-          });
-        } else {
-          allSentences.push({ blockId: block.id, sentenceIndex: sIdx, text: trimmed });
-        }
+        rawSentences.push({ blockId: block.id, sentenceIndex: sIdx, text: trimmed });
       }
     });
   }
 
-  if (allSentences.length === 0) {
+  // 2. Slice into provider-safe natural chunks
+  const chunks = packSentenceUnits(rawSentences, maxChunkLength, (u, text) => ({ ...u, text }));
+
+  if (chunks.length === 0) {
     onProgress?.({
       chapterIndex: sectionIndex,
       chapterTitle,
@@ -267,31 +282,6 @@ export async function recordChapterAudio(
       errorMessage: 'Chapter has no readable text to record.',
     });
     return null;
-  }
-
-  // 2. Slice into provider-safe natural chunks
-
-  interface ChapterChunkItem {
-    text: string;
-    sentences: { blockId: string; sentenceIndex: number; text: string }[];
-  }
-
-  const chunks: ChapterChunkItem[] = [];
-  let curChunkText = '';
-  let curSentences: { blockId: string; sentenceIndex: number; text: string }[] = [];
-
-  for (const s of allSentences) {
-    if (curChunkText && curChunkText.length + 1 + s.text.length > maxChunkLength) {
-      chunks.push({ text: curChunkText, sentences: curSentences });
-      curChunkText = s.text;
-      curSentences = [s];
-    } else {
-      curChunkText = curChunkText ? curChunkText + ' ' + s.text : s.text;
-      curSentences.push(s);
-    }
-  }
-  if (curChunkText) {
-    chunks.push({ text: curChunkText, sentences: curSentences });
   }
 
   const totalParts = chunks.length;
@@ -308,6 +298,8 @@ export async function recordChapterAudio(
   const audioBlobs: Blob[] = [];
   const cues: ChapterAudioCue[] = [];
   let runningTimeSec = 0;
+
+  const headers = await getTtsRequestHeaders();
 
   // 3. Sequentially synthesize each chunk with auto-retry and audio duration cues
   for (let i = 0; i < chunks.length; i++) {
@@ -326,7 +318,7 @@ export async function recordChapterAudio(
         '/api/tts/speak',
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             text: chunk.text,
             provider,
@@ -345,7 +337,7 @@ export async function recordChapterAudio(
       const totalChars = chunk.text.length || 1;
 
       let chunkOffset = 0;
-      for (const sent of chunk.sentences) {
+      for (const sent of chunk.items) {
         const sentDur = (sent.text.length / totalChars) * chunkDur;
         const startSec = runningTimeSec + chunkOffset;
         const endSec = startSec + sentDur;
@@ -427,17 +419,20 @@ export async function recordChapterAudio(
     createdAt: Date.now(),
   }).catch(() => {});
 
-  const url = URL.createObjectURL(finalBlob);
   const fileName = savedFileName || formatChapterFileName(sectionIndex, chapterTitle);
+  let url = '';
 
   // If mobile or folder picker unavailable, trigger direct file download to device Downloads folder
   if (!savedFileName && typeof document !== 'undefined') {
+    url = URL.createObjectURL(finalBlob);
     const a = document.createElement('a');
     a.href = url;
     a.download = fileName;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+    const downloadUrl = url;
+    setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
   }
 
   onProgress?.({

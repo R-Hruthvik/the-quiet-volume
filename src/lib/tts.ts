@@ -1,5 +1,40 @@
 import type { TTSAudioMode, TTSProvider, TTSVoiceOption } from '../types/book';
 import { loadAudioBlob, saveAudioBlob } from './storage';
+import { supabase } from './supabase';
+
+export function getProviderMaxChunkLength(provider?: TTSProvider): number {
+  switch (provider) {
+    case 'groq':
+      return 180; // Groq Orpheus hard limit is 200 chars
+    case 'deepgram':
+      return 1800; // Deepgram Aura optimal prose limit under 2,000
+    case 'fish':
+      // Fish Audio has a strict 50 requests/day free tier quota.
+      // 2,500 chars strikes the optimal balance: stays within streaming timeout while minimizing request consumption.
+      return 2500;
+    case 'elevenlabs':
+      // ElevenLabs Turbo models support generous context
+      return 3500;
+    default:
+      return 1800;
+  }
+}
+
+export async function getTtsRequestHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (supabase) {
+    try {
+      const { data } = await supabase.auth.getSession();
+      const token = data?.session?.access_token;
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    } catch {
+      // Proceed without auth header if session lookup fails
+    }
+  }
+  return headers;
+}
 
 export interface SentenceCue {
   blockId: string;
@@ -591,13 +626,17 @@ export async function speakSentence(
 
     // 2. If still no audio, fetch from live API
     if (!audioUrl) {
-      const safeText = trimmed.length > 1800 ? trimmed.slice(0, 1800) : trimmed;
+      const maxLen = getProviderMaxChunkLength(provider);
+      const safeText = trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+      const headers = await getTtsRequestHeaders();
+      if (speakToken !== activeSpeakToken) return;
+
       const controller = new AbortController();
       activeFetchController = controller;
 
       const response = await fetch('/api/tts/speak', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           text: safeText,
           provider,

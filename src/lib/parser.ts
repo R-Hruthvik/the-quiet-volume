@@ -105,20 +105,19 @@ function getLayoutMetrics(config: PaginationConfig): LayoutMetrics {
   const lineHeightPx = fontSizePx * lineHeight;
   const paragraphGapPx = defaults.paragraphGapRem * 16;
 
-  // Reserve space for notebook header or novel footer, plus a small safety buffer.
-  const headerReservePx = pageFormat === 'notebook' ? 34 : 0;
-  const footerReservePx = pageFormat === 'novel' ? 26 : 0;
-  // Small safety buffer: prefer a little breathing room over clipped text.
-  const safetyPx = 14;
+  // Reserve space for notebook header or novel footer, plus a minimal safety buffer.
+  const headerReservePx = pageFormat === 'notebook' ? 28 : 0;
+  const footerReservePx = pageFormat === 'novel' ? 22 : 0;
+  const safetyPx = 10;
   const contentHeightPx = Math.max(
     180,
     pageHeightPx - padTop - padBottom - headerReservePx - footerReservePx - safetyPx
   );
 
-  // Conservative char-width estimate (slightly lower chars/line = safer against clipping).
+  // Calibrated char-width estimate matching rendered font metrics.
   const avgCharWidth =
     fontSizePx *
-    (hand === 'caveat' ? 0.48 : hand === 'patrick' ? 0.52 : hand === 'serif' ? 0.52 : 0.51);
+    (hand === 'caveat' ? 0.43 : hand === 'patrick' ? 0.46 : hand === 'serif' ? 0.48 : 0.45);
   const charsPerLine = Math.max(24, Math.floor(contentWidthPx / avgCharWidth));
 
   const chapterTitleFontPx = pageFormat === 'notebook' ? 23 : 28;
@@ -602,7 +601,7 @@ export function buildVolumeFromDocs(
     identity: generateBookIdentity(title || 'Untitled Volume'),
     createdAt: now,
     lastOpenedAt: now,
-    lastPageIndex: 3, // Opens directly to first readable content page (after bookplate, title, TOC)
+    lastPageIndex: 0,
     dogEaredPages: [],
     notes: [],
     highlights: {},
@@ -670,31 +669,35 @@ function normalizeBlocksForCapacity(
       out.push(b);
       continue;
     }
-    const sentences = b.text.match(/[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g) || [b.text];
+    const sentences = splitIntoSentences(b.text);
+    const chunks: string[] = [];
     let chunk = '';
-    let partIdx = 0;
     for (const sentence of sentences) {
-      if (chunk.length + sentence.length > maxChars && chunk.trim().length > 0) {
-        out.push({
-          ...b,
-          id: partIdx === 0 ? b.id : `${b.id}-p${partIdx}`,
-          text: chunk.trim(),
-          dropCap: partIdx === 0 ? b.dropCap : false,
-        });
+      const sep = chunk ? ' ' : '';
+      if (chunk.length + sep.length + sentence.length > maxChars && chunk.trim().length > 0) {
+        chunks.push(chunk.trim());
         chunk = sentence;
-        partIdx += 1;
       } else {
-        chunk += sentence;
+        chunk += sep + sentence;
       }
     }
     if (chunk.trim()) {
+      chunks.push(chunk.trim());
+    }
+
+    if (chunks.length <= 1) {
+      out.push(b);
+      continue;
+    }
+
+    chunks.forEach((text, partIdx) => {
       out.push({
         ...b,
-        id: partIdx === 0 ? b.id : `${b.id}-p${partIdx}`,
-        text: chunk.trim(),
+        id: `${b.id}-n${partIdx}`,
+        text,
         dropCap: partIdx === 0 ? b.dropCap : false,
       });
-    }
+    });
   }
   return out;
 }
@@ -802,7 +805,7 @@ export function paginateBook(volume: BookVolume, config: PaginationConfig): Pagi
       const remainingCapacity = capacity - currentWeight;
       let didSplit = false;
 
-      if (block.kind === 'paragraph' && remainingCapacity >= metrics.lineHeightPx * 3.2) {
+      if (block.kind === 'paragraph' && remainingCapacity >= metrics.lineHeightPx * 1.4) {
         const sentences = splitIntoSentences(block.text);
         if (sentences.length > 1) {
           const headSentences: string[] = [];
@@ -823,7 +826,7 @@ export function paginateBook(volume: BookVolume, config: PaginationConfig): Pagi
           if (headSentences.length > 0 && tailSentences.length > 0) {
             const headText = headSentences.join(' ').trim();
             const tailText = tailSentences.join(' ').trim();
-            if (headText.length >= 45 && tailText.length >= 35) {
+            if (headText.length >= 25 && tailText.length >= 25) {
               const headBlock: BookBlock = {
                 ...block,
                 id: `${block.id}-p1`,
@@ -892,6 +895,24 @@ export function paginateBook(volume: BookVolume, config: PaginationConfig): Pagi
 export function getFirstReadablePageIndex(pages: PaginatedPage[]): number {
   const firstContent = pages.find((p) => p.kind === 'content');
   return firstContent ? firstContent.index : 0;
+}
+
+/**
+ * Resolves the page index for a volume against the current pagination.
+ * Prefers `lastBlockId` so chapter/reading position survives font/size/layout changes.
+ */
+export function resolvePageIndexForVolume(
+  pages: PaginatedPage[],
+  volume: Pick<BookVolume, 'lastPageIndex' | 'lastBlockId'>
+): number {
+  if (pages.length === 0) return 0;
+  if (volume.lastBlockId) {
+    const matched = pages.find((p) =>
+      p.blocks?.some((b) => b.id === volume.lastBlockId)
+    );
+    if (matched) return matched.index;
+  }
+  return Math.max(0, Math.min(volume.lastPageIndex || 0, pages.length - 1));
 }
 
 export function clampSpreadStart(
@@ -1007,42 +1028,50 @@ export function formatShortDate(timestamp: number): string {
  * Handles paragraphs that were split across pages (-p1 on page N, -p2 on page N+1).
  */
 export function resolveCueToPageAndBlock(
-  paginatedPages: PageLayout[],
+  paginatedPages: PaginatedPage[],
   cue: { blockId: string; sentenceIndex: number }
 ): { pageIndex: number; blockId: string; sentenceIndex: number } | null {
   if (!paginatedPages || paginatedPages.length === 0) return null;
+
+  const pPrefix = `${cue.blockId}-p`;
+  const nPrefix = `${cue.blockId}-n`;
+  let cumulativeSentences = 0;
+  let lastSplitMatch: { pageIndex: number; blockId: string; prevCumulative: number } | null = null;
 
   for (let pIdx = 0; pIdx < paginatedPages.length; pIdx++) {
     const page = paginatedPages[pIdx];
     if (!page.blocks || page.blocks.length === 0) continue;
 
-    // 1. Direct block ID match
-    const exactBlock = page.blocks.find((b) => b.id === cue.blockId);
-    if (exactBlock) {
-      return { pageIndex: pIdx, blockId: exactBlock.id, sentenceIndex: cue.sentenceIndex };
-    }
-
-    // 2. Check if block was split across pages (-p1 on this page)
-    const p1Block = page.blocks.find((b) => b.id === `${cue.blockId}-p1`);
-    if (p1Block) {
-      const p1Sentences = splitIntoSentences(p1Block.text);
-      if (cue.sentenceIndex < p1Sentences.length) {
-        return { pageIndex: pIdx, blockId: p1Block.id, sentenceIndex: cue.sentenceIndex };
+    for (const block of page.blocks) {
+      if (block.id === cue.blockId) {
+        return { pageIndex: pIdx, blockId: block.id, sentenceIndex: cue.sentenceIndex };
       }
-      // If sentenceIndex >= p1Sentences.length, it is in -p2 on a subsequent page
-      const p2TargetId = `${cue.blockId}-p2`;
-      for (let p2Idx = pIdx + 1; p2Idx < paginatedPages.length; p2Idx++) {
-        const p2Page = paginatedPages[p2Idx];
-        const p2Block = p2Page.blocks?.find((b) => b.id === p2TargetId);
-        if (p2Block) {
+
+      if (block.id.startsWith(pPrefix) || block.id.startsWith(nPrefix)) {
+        const partCount = splitIntoSentences(block.text).length;
+        if (cue.sentenceIndex < cumulativeSentences + partCount) {
           return {
-            pageIndex: p2Idx,
-            blockId: p2Block.id,
-            sentenceIndex: Math.max(0, cue.sentenceIndex - p1Sentences.length),
+            pageIndex: pIdx,
+            blockId: block.id,
+            sentenceIndex: Math.max(0, cue.sentenceIndex - cumulativeSentences),
           };
         }
+        lastSplitMatch = {
+          pageIndex: pIdx,
+          blockId: block.id,
+          prevCumulative: cumulativeSentences,
+        };
+        cumulativeSentences += partCount;
       }
     }
+  }
+
+  if (lastSplitMatch) {
+    return {
+      pageIndex: lastSplitMatch.pageIndex,
+      blockId: lastSplitMatch.blockId,
+      sentenceIndex: Math.max(0, cue.sentenceIndex - lastSplitMatch.prevCumulative),
+    };
   }
   return null;
 }

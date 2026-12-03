@@ -1,6 +1,7 @@
 import type { BookVolume, ReaderSettings } from '../types/book';
 import { deleteOpfsBookDirectory } from './fileSystemStorage';
 import {
+  DEFAULT_LIGHTING_MODE,
   isValidEnvironmentSurface,
   isValidLightingMode,
   isValidPaperStock,
@@ -84,7 +85,7 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   writingSize: 'natural',
   pageSpacing: 'natural',
   paper: 'white-cotton',
-  lighting: 'daylight',
+  lighting: DEFAULT_LIGHTING_MODE,
   autoLighting: false,
   environment: 'wooden-table',
   reducedMotion: false,
@@ -98,9 +99,13 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   ttsAudioMode: 'recorded',
 };
 
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+
 function openDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (dbPromise) return dbPromise;
+
+  dbPromise = new Promise((resolve) => {
     try {
       const request = indexedDB.open(DB_NAME, DB_VERSION);
       request.onupgradeneeded = () => {
@@ -113,12 +118,28 @@ function openDb(): Promise<IDBDatabase | null> {
           audioStore.createIndex('volumeId', 'volumeId', { unique: false });
         }
       };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => resolve(null);
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onclose = () => {
+          dbPromise = null;
+        };
+        db.onversionchange = () => {
+          db.close();
+          dbPromise = null;
+        };
+        resolve(db);
+      };
+      request.onerror = () => {
+        dbPromise = null;
+        resolve(null);
+      };
     } catch {
+      dbPromise = null;
       resolve(null);
     }
   });
+
+  return dbPromise;
 }
 
 export async function saveChapterAudio(record: ChapterAudioRecord): Promise<void> {
@@ -155,28 +176,17 @@ export async function loadChapterAudio(
   });
 }
 
-export async function hasChapterAudio(
-  volumeId: string,
-  sectionIndex: number
-): Promise<boolean> {
-  const record = await loadChapterAudio(volumeId, sectionIndex);
-  return !!record && !!record.audioBlob;
-}
-
 export async function listSavedAudioChapters(volumeId: string): Promise<number[]> {
   const db = await openDb();
   if (!db) return [];
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_CHAPTER_AUDIO, 'readonly');
-      const store = tx.objectStore(STORE_CHAPTER_AUDIO);
-      const req = store.getAll();
+      const index = tx.objectStore(STORE_CHAPTER_AUDIO).index('volumeId');
+      const req = index.getAll(IDBKeyRange.only(volumeId));
       req.onsuccess = () => {
         const records = (req.result as ChapterAudioRecord[]) || [];
-        const sectionIndices = records
-          .filter((r) => r.volumeId === volumeId)
-          .map((r) => r.sectionIndex);
-        resolve(sectionIndices);
+        resolve(records.map((r) => r.sectionIndex));
       };
       req.onerror = () => resolve([]);
     } catch {
@@ -192,13 +202,12 @@ export async function deleteVolumeAudio(volumeId: string): Promise<void> {
     try {
       const tx = db.transaction(STORE_CHAPTER_AUDIO, 'readwrite');
       const store = tx.objectStore(STORE_CHAPTER_AUDIO);
-      const req = store.getAll();
+      const index = store.index('volumeId');
+      const req = index.getAllKeys(IDBKeyRange.only(volumeId));
       req.onsuccess = () => {
-        const records = (req.result as ChapterAudioRecord[]) || [];
-        for (const r of records) {
-          if (r.volumeId === volumeId) {
-            store.delete(r.id);
-          }
+        const keys = (req.result as IDBValidKey[]) || [];
+        for (const key of keys) {
+          store.delete(key);
         }
       };
       tx.oncomplete = () => resolve();
@@ -253,25 +262,6 @@ export async function loadAudioBlob(id: string): Promise<Blob | null> {
       req.onerror = () => resolve(null);
     } catch {
       resolve(null);
-    }
-  });
-}
-
-export async function countVolumeAudio(volumeId: string): Promise<number> {
-  const db = await openDb();
-  if (!db) return 0;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(STORE_CHAPTER_AUDIO, 'readonly');
-      const store = tx.objectStore(STORE_CHAPTER_AUDIO);
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const records = (req.result as ChapterAudioRecord[]) || [];
-        resolve(records.filter((r) => r.volumeId === volumeId).length);
-      };
-      req.onerror = () => resolve(0);
-    } catch {
-      resolve(0);
     }
   });
 }

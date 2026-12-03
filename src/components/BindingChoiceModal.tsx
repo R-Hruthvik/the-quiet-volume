@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { processImportedFolder } from '../lib/fileImporter';
+import { pickFolderViaDirectoryPicker, processImportedFolder } from '../lib/fileImporter';
 import { ColophonMark } from './BookOrnaments';
 
 export interface StagedChapter {
@@ -29,6 +29,13 @@ export function BindingChoiceModal({ isOpen, onClose, onBind }: BindingChoiceMod
   const singleFileInputRef = useRef<HTMLInputElement | null>(null);
   const stagingFileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     if (folderInputRef.current) {
@@ -45,6 +52,27 @@ export function BindingChoiceModal({ isOpen, onClose, onBind }: BindingChoiceMod
       setStagedFiles([]);
       setCustomTitle('');
     }
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    prevFocusRef.current = document.activeElement as HTMLElement | null;
+    const focusTimer = window.setTimeout(() => {
+      dialogRef.current?.focus();
+    }, 0);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', onKeyDown);
+      prevFocusRef.current?.focus();
+    };
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -96,55 +124,16 @@ export function BindingChoiceModal({ isOpen, onClose, onBind }: BindingChoiceMod
 
   const triggerFolderPicker = async () => {
     // If showDirectoryPicker is supported (Desktop Chromium), use it; Android Chrome uses the input
-    if (
-      typeof window !== 'undefined' &&
-      'showDirectoryPicker' in window &&
-      !/Android/i.test(navigator.userAgent)
-    ) {
-      try {
-        const dirHandle = await (window as any).showDirectoryPicker();
-        const collectedFiles: File[] = [];
-
-        async function readDir(handle: any, prefix = '') {
-          for await (const entry of handle.values()) {
-            if (entry.kind === 'file') {
-              const lower = entry.name.toLowerCase();
-              if (lower.startsWith('.') || lower.startsWith('__macosx')) continue;
-              if (
-                lower.endsWith('.txt') ||
-                lower.endsWith('.md') ||
-                lower.endsWith('.markdown') ||
-                lower.endsWith('.text') ||
-                lower.endsWith('.epub') ||
-                lower.endsWith('.pdf')
-              ) {
-                const file = await entry.getFile();
-                Object.defineProperty(file, 'webkitRelativePath', {
-                  value: prefix ? `${prefix}/${file.name}` : `${handle.name}/${file.name}`,
-                  writable: true,
-                });
-                collectedFiles.push(file);
-              }
-            } else if (entry.kind === 'directory') {
-              if (!entry.name.startsWith('.')) {
-                await readDir(
-                  entry,
-                  prefix ? `${prefix}/${entry.name}` : `${handle.name}/${entry.name}`
-                );
-              }
-            }
-          }
-        }
-
-        await readDir(dirHandle);
-        if (collectedFiles.length > 0) {
-          const { files: sorted, title } = await processImportedFolder(collectedFiles);
-          onBind(sorted, title || dirHandle.name);
+    if (!/Android/i.test(navigator.userAgent)) {
+      const picked = await pickFolderViaDirectoryPicker();
+      if (picked?.aborted) return;
+      if (picked && picked.files.length > 0) {
+        const { files: sorted, title } = await processImportedFolder(picked.files);
+        if (sorted.length > 0) {
+          onBind(sorted, title || picked.folderName);
           onClose();
           return;
         }
-      } catch (err: any) {
-        if (err.name === 'AbortError') return;
       }
     }
 
@@ -180,49 +169,53 @@ export function BindingChoiceModal({ isOpen, onClose, onBind }: BindingChoiceMod
       role="dialog"
       aria-modal="true"
       aria-labelledby="binding-choice-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 sm:p-6 backdrop-blur-[2px] overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 sm:p-6 backdrop-blur-[2px] overflow-y-auto overscroll-contain"
       onClick={onClose}
     >
-      {/* Hidden file pickers */}
-      <input
-        ref={singleFileInputRef}
-        type="file"
-        accept=".txt,.md,.markdown,.text,.pdf,.epub,.zip,text/plain,application/pdf,application/epub+zip,application/zip"
-        onChange={handleSingleFileChange}
-        className="sr-only"
-        aria-hidden="true"
-      />
-      <input
-        ref={stagingFileInputRef}
-        type="file"
-        multiple
-        accept=".txt,.md,.markdown,.text,.pdf,.epub,.zip,text/plain,application/pdf,application/epub+zip,application/zip"
-        onChange={handleStagingFilesChange}
-        className="sr-only"
-        aria-hidden="true"
-      />
-      <input
-        ref={folderInputRef}
-        type="file"
-        multiple
-        accept=".txt,.md,.markdown,.text,.pdf,.epub,text/plain,application/pdf"
-        onChange={handleFolderChange}
-        className="sr-only"
-        aria-hidden="true"
-      />
-
       <div
-        className="relative w-full max-w-lg rounded-[3px] border border-[#C6BBA6] bg-[#F7F2E7] p-5 sm:p-7 text-[#2A231C] shadow-2xl texture-paper-grain my-auto max-h-[92vh] flex flex-col"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="relative w-full max-w-lg rounded-[3px] border border-[#C6BBA6] bg-[#F7F2E7] p-5 sm:p-7 text-[#2A231C] shadow-2xl texture-paper-grain my-auto max-h-[92dvh] flex flex-col overscroll-contain focus:outline-none"
         onClick={(e) => e.stopPropagation()}
         style={{ transform: 'rotate(-0.3deg)' }}
       >
+        {/* Hidden file pickers inside stopPropagation container so .click() doesn't bubble to backdrop */}
+        <input
+          ref={singleFileInputRef}
+          type="file"
+          tabIndex={-1}
+          accept=".txt,.md,.markdown,.text,.pdf,.epub,.zip,text/plain,application/pdf,application/epub+zip,application/zip"
+          onChange={handleSingleFileChange}
+          className="sr-only"
+          aria-hidden="true"
+        />
+        <input
+          ref={stagingFileInputRef}
+          type="file"
+          multiple
+          tabIndex={-1}
+          accept=".txt,.md,.markdown,.text,.pdf,.epub,.zip,text/plain,application/pdf,application/epub+zip,application/zip"
+          onChange={handleStagingFilesChange}
+          className="sr-only"
+          aria-hidden="true"
+        />
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          tabIndex={-1}
+          accept=".txt,.md,.markdown,.text,.pdf,.epub,text/plain,application/pdf"
+          onChange={handleFolderChange}
+          className="sr-only"
+          aria-hidden="true"
+        />
         {/* Header decoration & title */}
         <div className="flex items-center justify-between border-b border-[#2A231C]/15 pb-3">
           <div className="flex items-center gap-2.5">
             <ColophonMark symbol="leaf" size={20} color="#7B5D3B" />
-            <h2 id="binding-choice-title" className="font-hand-kalam text-xl sm:text-2xl font-bold tracking-tight">
+            <h1 id="binding-choice-title" className="font-hand-kalam text-xl sm:text-2xl font-bold tracking-tight">
               {view === 'choices' ? 'Bind New Volume' : 'Staging Tray'}
-            </h2>
+            </h1>
           </div>
           <button
             type="button"
@@ -324,7 +317,7 @@ export function BindingChoiceModal({ isOpen, onClose, onBind }: BindingChoiceMod
                 value={customTitle}
                 onChange={(e) => setCustomTitle(e.target.value)}
                 placeholder="e.g. My Collected Essays"
-                className="mt-1 w-full rounded-[2px] border border-[#C6BBA6] bg-[#FCFAF5] px-3 py-2 font-hand-kalam text-base text-[#2A231C] placeholder:text-[#9A8E7E] focus:border-[#7B5D3B] focus:outline-none"
+                className="mt-1 w-full rounded-[2px] border border-[#C6BBA6] bg-[#FCFAF5] px-3 py-2 font-hand-kalam text-base text-[#2A231C] placeholder:text-[#9A8E7E] focus:border-[#7B5D3B] focus-visible:outline-2 focus-visible:outline-offset-2"
               />
             </div>
 

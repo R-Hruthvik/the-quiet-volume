@@ -135,7 +135,28 @@ async function parsePdfFile(file: File): Promise<ParsedSourceDoc> {
   }
 }
 
-async function parseEpubFile(file: File): Promise<ParsedSourceDoc> {
+export function resolveEpubHref(baseDir: string, href: string): string {
+  const raw = href.split('#')[0].split('?')[0];
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    // Keep raw if percent-encoding is malformed
+  }
+  const combined = (baseDir + decoded).replace(/\\/g, '/');
+  const parts: string[] = [];
+  for (const seg of combined.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return parts.join('/');
+}
+
+export async function parseEpubFile(file: File): Promise<ParsedSourceDoc> {
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   let title = cleanFileStem(file.name);
   let author: string | undefined;
@@ -166,8 +187,7 @@ async function parseEpubFile(file: File): Promise<ParsedSourceDoc> {
       const id = item.getAttribute('id');
       const href = item.getAttribute('href');
       if (id && href) {
-        const cleanHref = href.split('#')[0].split('?')[0];
-        manifestMap.set(id, baseDir + cleanHref);
+        manifestMap.set(id, resolveEpubHref(baseDir, href));
       }
     });
 
@@ -228,7 +248,7 @@ async function parseZipArchive(file: File): Promise<ParsedSourceDoc[]> {
 
   for (const { path, entry } of entries) {
     const baseName = path.split('/').pop() || path;
-    if (/\.(txt|md|markdown)$/i.test(baseName)) {
+    if (/\.(txt|md|markdown|text)$/i.test(baseName)) {
       const text = await entry.async('string');
       if (text.trim()) {
         docs.push({
@@ -238,11 +258,18 @@ async function parseZipArchive(file: File): Promise<ParsedSourceDoc[]> {
           meta: {
             name: baseName,
             size: text.length,
-            type: baseName.endsWith('.md') ? 'text/markdown' : 'text/plain',
+            type: /\.(md|markdown)$/i.test(baseName) ? 'text/markdown' : 'text/plain',
             lastModified: file.lastModified,
           },
         });
       }
+    } else if (/\.epub$/i.test(baseName)) {
+      const blob = await entry.async('blob');
+      const innerFile = new File([blob], baseName, {
+        type: 'application/epub+zip',
+        lastModified: file.lastModified,
+      });
+      docs.push(await parseEpubFile(innerFile));
     } else if (/\.pdf$/i.test(baseName)) {
       const blob = await entry.async('blob');
       const innerFile = new File([blob], baseName, {
@@ -433,4 +460,52 @@ export async function processImportedFolder(files: File[]): Promise<{ files: Fil
   }
 
   return { files: validFiles, title: folderName };
+}
+
+export async function pickFolderViaDirectoryPicker(): Promise<{
+  files: File[];
+  folderName: string;
+  aborted?: boolean;
+} | null> {
+  if (typeof window === 'undefined' || !('showDirectoryPicker' in window)) {
+    return null;
+  }
+
+  try {
+    const dirHandle = await (window as any).showDirectoryPicker();
+    const collectedFiles: File[] = [];
+
+    async function readDir(handle: any, prefix = '') {
+      for await (const entry of handle.values()) {
+        if (entry.kind === 'file') {
+          const lower = entry.name.toLowerCase();
+          if (lower.startsWith('.') || lower.startsWith('__macosx')) continue;
+          if (/\.(txt|md|markdown|text|epub|pdf)$/i.test(lower)) {
+            const file = await entry.getFile();
+            if (file.size > 25) {
+              Object.defineProperty(file, 'webkitRelativePath', {
+                value: prefix ? `${prefix}/${file.name}` : `${handle.name}/${file.name}`,
+                writable: true,
+              });
+              collectedFiles.push(file);
+            }
+          }
+        } else if (entry.kind === 'directory' && !entry.name.startsWith('.')) {
+          await readDir(
+            entry,
+            prefix ? `${prefix}/${entry.name}` : `${handle.name}/${entry.name}`
+          );
+        }
+      }
+    }
+
+    await readDir(dirHandle);
+    if (collectedFiles.length === 0) return null;
+    return { files: collectedFiles, folderName: dirHandle.name };
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      return { files: [], folderName: '', aborted: true };
+    }
+    return null;
+  }
 }

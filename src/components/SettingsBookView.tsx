@@ -133,6 +133,7 @@ interface SettingsBookViewProps {
   onJumpToPageIndex: (pageIndex: number, highlightBlockId?: string) => void;
   onReturn: () => void;
   onCloseAllToTable: () => void;
+  shortcutsDisabled?: boolean;
 }
 
 export function SettingsBookView({
@@ -151,6 +152,7 @@ export function SettingsBookView({
   onJumpToPageIndex,
   onReturn,
   onCloseAllToTable,
+  shortcutsDisabled = false,
 }: SettingsBookViewProps) {
   const [viewport, setViewport] = useState({
     w: typeof window !== 'undefined' ? window.innerWidth : 1440,
@@ -189,7 +191,10 @@ export function SettingsBookView({
     };
     updateVoices();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.onvoiceschanged = updateVoices;
+      window.speechSynthesis.addEventListener('voiceschanged', updateVoices);
+      return () => {
+        window.speechSynthesis.removeEventListener('voiceschanged', updateVoices);
+      };
     }
   }, []);
 
@@ -224,9 +229,13 @@ export function SettingsBookView({
         previewAudioRef.current.pause();
         previewAudioRef.current = null;
       }
+      if (flipTimerRef.current) {
+        window.clearTimeout(flipTimerRef.current);
+      }
     };
   }, []);
 
+  const flipTimerRef = useRef<number | null>(null);
   const scrollStateRef = useRef(createInitialScrollState());
   const touchStartRef = useRef<{ x: number; y: number; scrollY: number } | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -286,8 +295,12 @@ export function SettingsBookView({
   const triggerLeafFlip = useCallback(
     (dir: 'forward' | 'backward') => {
       if (settings.reducedMotion) return;
+      if (flipTimerRef.current) {
+        window.clearTimeout(flipTimerRef.current);
+      }
       setFlipLeaf((prev) => ({ dir, seq: (prev?.seq || 0) + 1 }));
-      window.setTimeout(() => {
+      flipTimerRef.current = window.setTimeout(() => {
+        flipTimerRef.current = null;
         setFlipLeaf((curr) => (curr ? null : curr));
       }, 360);
     },
@@ -340,6 +353,7 @@ export function SettingsBookView({
 
   // Identical keyboard navigation as the reading book!
   useEffect(() => {
+    if (shortcutsDisabled) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isEditable =
@@ -426,6 +440,7 @@ export function SettingsBookView({
     viewport.h,
     settings.cameraZoom,
     onUpdateSettings,
+    shortcutsDisabled,
   ]);
 
   // Same decoupled scroll-before-flip event engine as the reading book
@@ -1663,20 +1678,24 @@ export function SettingsBookView({
                   return (
                     <div
                       key={opt.id}
-                      onClick={() =>
-                        onUpdateSettings({
-                          ttsProvider: opt.provider,
-                          ttsVoice: opt.voice,
-                        })
-                      }
-                      className={`flex min-h-[44px] flex-col justify-center gap-1 rounded-[3px] border p-2.5 transition-all cursor-pointer ${
+                      className={`flex min-h-[44px] items-center gap-2 rounded-[3px] border p-2.5 transition-all ${
                         isSelected
                           ? 'border-[#7C5E3E] bg-[#7C5E3E]/10 ring-1 ring-[#7C5E3E]/30'
-                          : 'border-black/15 hover:border-black/30 active:bg-black/5 bg-black/[0.02]'
+                          : 'border-black/15 hover:border-black/30 bg-black/[0.02]'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() =>
+                          onUpdateSettings({
+                            ttsProvider: opt.provider,
+                            ttsVoice: opt.voice,
+                          })
+                        }
+                        className="flex flex-1 min-w-0 flex-col justify-center gap-1 text-left cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-hand-caveat text-[17px] font-medium leading-none">
                             {opt.name}
                           </span>
@@ -1697,31 +1716,28 @@ export function SettingsBookView({
                           </span>
                         </div>
 
-                        {opt.previewUrl && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handlePlayPreview(opt);
-                            }}
-                            title={isPlaying ? 'Pause voice sample' : 'Listen to voice sample'}
-                            className={`flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[2px] border px-2.5 py-1 font-hand-patrick text-[11px] transition-colors cursor-pointer ${
-                              isPlaying
-                                ? 'border-amber-700 bg-amber-100 text-amber-900'
-                                : 'border-black/20 hover:bg-black/8 active:bg-black/15 text-[#3A3026]'
-                            }`}
-                          >
-                            {isPlaying ? '⏸ Pause' : '▶ Sample'}
-                          </button>
-                        )}
-                      </div>
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-hand-patrick opacity-80">
+                          <span>{opt.style} · {opt.gender}</span>
+                          <span className="text-[10px] tabular-nums font-book-mono opacity-90">
+                            {opt.allowanceInfo}
+                          </span>
+                        </div>
+                      </button>
 
-                      <div className="flex items-center justify-between text-[11px] font-hand-patrick opacity-80">
-                        <span>{opt.style} · {opt.gender}</span>
-                        <span className="text-[10px] tabular-nums font-book-mono opacity-90">
-                          {opt.allowanceInfo}
-                        </span>
-                      </div>
+                      {opt.previewUrl && (
+                        <button
+                          type="button"
+                          onClick={() => handlePlayPreview(opt)}
+                          title={isPlaying ? 'Pause voice sample' : 'Listen to voice sample'}
+                          className={`flex shrink-0 min-h-[44px] min-w-[44px] items-center justify-center rounded-[2px] border px-2.5 py-1 font-hand-patrick text-[11px] transition-colors cursor-pointer ${
+                            isPlaying
+                              ? 'border-amber-700 bg-amber-100 text-amber-900'
+                              : 'border-black/20 hover:bg-black/8 active:bg-black/15 text-[#3A3026]'
+                          }`}
+                        >
+                          {isPlaying ? '⏸ Pause' : '▶ Sample'}
+                        </button>
+                      )}
                     </div>
                   );
                 })}
@@ -2134,10 +2150,20 @@ export function SettingsBookView({
           <div
             data-testid="settings-mobile-page-indicator"
             className="flex min-w-[64px] max-w-[110px] flex-col items-center justify-center px-1 text-center select-none"
-            title={`p. ${clampedPageIndex} / 8 · ${chapterTitle}`}
+            title={`${
+              clampedPageIndex === 0
+                ? 'Title'
+                : clampedPageIndex === 1
+                ? 'Contents'
+                : `p. ${clampedPageIndex - 1} / 8`
+            } · ${chapterTitle}`}
           >
             <span className="font-hand-patrick text-xs font-semibold tabular-nums leading-tight">
-              p. {clampedPageIndex} / 8
+              {clampedPageIndex === 0
+                ? 'Title'
+                : clampedPageIndex === 1
+                ? 'Contents'
+                : `p. ${clampedPageIndex - 1} / 8`}
             </span>
             <span className="w-full truncate font-hand-patrick text-[9.5px] opacity-75 leading-tight">
               {chapterTitle}

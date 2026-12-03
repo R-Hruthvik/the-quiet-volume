@@ -346,51 +346,53 @@ export function TocPage({
         ) : (
           <ol className="space-y-3">
             {filtered.map((entry) => (
-              <li key={`${entry.sectionIndex}-${entry.title}`} className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => onSelectPageNumber(entry.pageNumber)}
-                  className="group flex flex-1 items-baseline justify-between gap-3 text-left transition-opacity hover:opacity-70 cursor-pointer min-w-0"
-                >
-                  <span className={`${handClass} text-[15px] sm:text-[16px] leading-snug truncate flex items-center gap-1.5`}>
-                    {entry.title}
-                    {savedChapterIndices?.includes(entry.sectionIndex) && (
-                      <span
-                        title="Full chapter audio ready"
-                        aria-label="Full chapter audio ready"
-                        className="inline-flex items-center text-xs opacity-80"
-                      >
-                        🎧
-                      </span>
-                    )}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className="flex-1 border-b border-dotted shrink-0 min-w-[20px]"
-                    style={{ borderColor: `${paper.ink}25` }}
-                  />
-                  <span
-                    className="shrink-0 font-hand-patrick text-xs tabular-nums"
-                    style={{ color: paper.pencilInk }}
-                  >
-                    {entry.pageNumber}
-                  </span>
-                </button>
-                {onStartReadAloud && (
+              <li key={`${entry.sectionIndex}-${entry.title}`}>
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => onStartReadAloud(entry.pageNumber)}
-                    title={`Read "${entry.title}" aloud`}
-                    aria-label={`Read "${entry.title}" aloud`}
-                    className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded p-1 text-xs opacity-40 hover:opacity-100 hover:bg-black/5 transition-all cursor-pointer touch-manipulation shrink-0"
-                    style={{ color: paper.pencilInk }}
+                    onClick={() => onSelectPageNumber(entry.pageNumber)}
+                    className="group flex flex-1 items-baseline justify-between gap-3 text-left transition-opacity hover:opacity-70 cursor-pointer min-w-0"
                   >
-                    🔊
+                    <span className={`${handClass} text-[15px] sm:text-[16px] leading-snug truncate flex items-center gap-1.5`}>
+                      {entry.title}
+                      {savedChapterIndices?.includes(entry.sectionIndex) && (
+                        <span
+                          title="Full chapter audio ready"
+                          aria-label="Full chapter audio ready"
+                          className="inline-flex items-center text-xs opacity-80"
+                        >
+                          🎧
+                        </span>
+                      )}
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="flex-1 border-b border-dotted shrink-0 min-w-[20px]"
+                      style={{ borderColor: `${paper.ink}25` }}
+                    />
+                    <span
+                      className="shrink-0 font-hand-patrick text-xs tabular-nums"
+                      style={{ color: paper.pencilInk }}
+                    >
+                      {entry.pageNumber}
+                    </span>
                   </button>
-                )}
+                  {onStartReadAloud && (
+                    <button
+                      type="button"
+                      onClick={() => onStartReadAloud(entry.pageNumber)}
+                      title={`Read "${entry.title}" aloud`}
+                      aria-label={`Read "${entry.title}" aloud`}
+                      className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded p-1 text-xs opacity-40 hover:opacity-100 hover:bg-black/5 transition-all cursor-pointer touch-manipulation shrink-0"
+                      style={{ color: paper.pencilInk }}
+                    >
+                      🔊
+                    </button>
+                  )}
+                </div>
                 {isCollection && entry.sourceFile && (
                   <span
-                    className="block pl-1 font-hand-patrick text-[11px] opacity-65"
+                    className="block pl-1 font-hand-patrick text-[11px] opacity-65 truncate"
                     style={{ color: paper.pencilInk }}
                   >
                     {entry.sourceFile}

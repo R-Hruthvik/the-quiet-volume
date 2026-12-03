@@ -227,6 +227,37 @@ export async function saveChapterAudioFile(
   return savedPath;
 }
 
+async function findChapterFileInDir(
+  rootHandle: FileSystemDirectoryHandle,
+  dirName: string,
+  prefix: string,
+  chapterIndex: number,
+  chapterTitle?: string
+): Promise<{ bookDir: FileSystemDirectoryHandle; targetHandle: FileSystemFileHandle; targetName: string } | null> {
+  try {
+    const bookDir = await rootHandle.getDirectoryHandle(dirName, { create: false }).catch(() => null);
+    if (!bookDir) return null;
+
+    for await (const [name, handle] of (bookDir as any).entries()) {
+      if (handle.kind === 'file' && name.startsWith(prefix) && name.endsWith('.mp3')) {
+        return { bookDir, targetHandle: handle, targetName: name };
+      }
+    }
+
+    if (chapterTitle) {
+      const explicitName = formatChapterFileName(chapterIndex, chapterTitle);
+      const targetHandle = await bookDir.getFileHandle(explicitName, { create: false }).catch(() => null);
+      if (targetHandle) {
+        return { bookDir, targetHandle, targetName: explicitName };
+      }
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getChapterAudioFile(
   bookTitle: string,
   chapterIndex: number,
@@ -242,27 +273,10 @@ export async function getChapterAudioFile(
     rootHandle: FileSystemDirectoryHandle
   ): Promise<{ file: File; url: string; metadata?: ChapterAudioMetadata } | null> => {
     try {
-      const bookDir = await rootHandle.getDirectoryHandle(dirName, { create: false }).catch(() => null);
-      if (!bookDir) return null;
+      const found = await findChapterFileInDir(rootHandle, dirName, prefix, chapterIndex, chapterTitle);
+      if (!found) return null;
 
-      let targetHandle: FileSystemFileHandle | null = null;
-      let targetName = '';
-      for await (const [name, handle] of (bookDir as any).entries()) {
-        if (handle.kind === 'file' && name.startsWith(prefix) && name.endsWith('.mp3')) {
-          targetHandle = handle;
-          targetName = name;
-          break;
-        }
-      }
-
-      if (!targetHandle && chapterTitle) {
-        const explicitName = formatChapterFileName(chapterIndex, chapterTitle);
-        targetHandle = await bookDir.getFileHandle(explicitName, { create: false }).catch(() => null);
-        targetName = explicitName;
-      }
-
-      if (!targetHandle) return null;
-
+      const { bookDir, targetHandle, targetName } = found;
       const file = await targetHandle.getFile();
       const url = URL.createObjectURL(file);
 
@@ -314,8 +328,21 @@ export async function hasChapterAudioFile(
   bookTitle: string,
   chapterIndex: number
 ): Promise<boolean> {
-  const item = await getChapterAudioFile(bookTitle, chapterIndex);
-  return !!item;
+  const padded = String(chapterIndex + 1).padStart(2, '0');
+  const prefix = `Chapter_${padded}`;
+  const dirName = sanitizeFileName(bookTitle || 'Untitled_Book');
+
+  const externalRoot = await getStoredDirectoryHandle();
+  if (externalRoot && (await findChapterFileInDir(externalRoot, dirName, prefix, chapterIndex))) {
+    return true;
+  }
+
+  const opfsRoot = await getOpfsAudiobooksDirectory();
+  if (opfsRoot && (await findChapterFileInDir(opfsRoot, dirName, prefix, chapterIndex))) {
+    return true;
+  }
+
+  return false;
 }
 
 export async function listSavedChapterAudioFiles(bookTitle: string, volumeId?: string): Promise<number[]> {

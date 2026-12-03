@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { getFolderNameFromFiles } from '../lib/fileImporter';
+import { getFolderNameFromFiles, pickFolderViaDirectoryPicker } from '../lib/fileImporter';
 import { computeDesktopTableLayout, getPhysicalBookMetrics } from '../lib/dimensions';
 import { getCoverMaterialClass } from '../lib/identity';
 import { getLightingSpec } from '../lib/lighting';
@@ -7,7 +7,7 @@ import { formatShortDate } from '../lib/parser';
 import { downloadLibraryBackup } from '../lib/storage';
 import { ColophonMark } from './BookOrnaments';
 import { BindingChoiceModal } from './BindingChoiceModal';
-import type { BookSizeId, BookVolume, LightingMode } from '../types/book';
+import type { BookSizeId, BookVolume, LightingMode, SyncStatus, UserProfile } from '../types/book';
 
 export interface PendingCollectionPrompt {
   fileNames: string[];
@@ -30,6 +30,10 @@ interface ClosedTableViewProps {
   onBindSampleManuscript: () => void;
   onOpenVolume: (volumeId: string) => void;
   onOpenSettingsBook: () => void;
+  profile?: UserProfile | null;
+  syncStatus?: SyncStatus;
+  onOpenProfile?: () => void;
+  shortcutsDisabled?: boolean;
 }
 
 export function ClosedTableView({
@@ -46,10 +50,17 @@ export function ClosedTableView({
   onBindSampleManuscript,
   onOpenVolume,
   onOpenSettingsBook,
+  profile,
+  syncStatus = 'idle',
+  onOpenProfile,
+  shortcutsDisabled = false,
 }: ClosedTableViewProps) {
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const multiFileInputRef = useRef<HTMLInputElement | null>(null);
+  const catalogDialogRef = useRef<HTMLDivElement | null>(null);
+  const prevCatalogFocusRef = useRef<HTMLElement | null>(null);
+  const pendingDialogRef = useRef<HTMLDivElement | null>(null);
+  const prevPendingFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (folderInputRef.current) {
@@ -69,6 +80,43 @@ export function ClosedTableView({
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogFilter, setCatalogFilter] = useState('');
   const [bindingModalOpen, setBindingModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (!catalogOpen) return;
+    prevCatalogFocusRef.current = document.activeElement as HTMLElement | null;
+    const t = window.setTimeout(() => catalogDialogRef.current?.focus(), 0);
+    return () => {
+      window.clearTimeout(t);
+      prevCatalogFocusRef.current?.focus();
+    };
+  }, [catalogOpen]);
+
+  useEffect(() => {
+    if (!pendingPrompt) return;
+    prevPendingFocusRef.current = document.activeElement as HTMLElement | null;
+    const t = window.setTimeout(() => pendingDialogRef.current?.focus(), 0);
+    return () => {
+      window.clearTimeout(t);
+      prevPendingFocusRef.current?.focus();
+    };
+  }, [pendingPrompt]);
+
+  useEffect(() => {
+    if (shortcutsDisabled || bindingModalOpen) return;
+    if (!catalogOpen && !pendingPrompt) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      if (pendingPrompt) {
+        pendingPrompt.onCancel();
+      } else if (catalogOpen) {
+        setCatalogOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [shortcutsDisabled, bindingModalOpen, catalogOpen, pendingPrompt]);
 
   useEffect(() => {
     const onResize = () => setViewport({ w: window.innerWidth, h: window.innerHeight });
@@ -107,14 +155,6 @@ export function ClosedTableView({
     );
   }, [volumes, catalogFilter]);
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selected = Array.from(e.target.files || []);
-    if (selected.length > 0) {
-      onSelectFiles(selected);
-    }
-    e.target.value = '';
-  };
-
   const handleMultiFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(e.target.files || []);
     if (selected.length > 0) {
@@ -151,51 +191,12 @@ export function ClosedTableView({
 
   const triggerFolderPicker = async () => {
     // 1. First try modern Directory Picker (Chrome/Edge on Linux/Windows/Mac)
-    if (typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
-      try {
-        const dirHandle = await (window as any).showDirectoryPicker();
-        const collectedFiles: File[] = [];
-
-        async function readDir(handle: any, prefix = '') {
-          for await (const entry of handle.values()) {
-            if (entry.kind === 'file') {
-              const lower = entry.name.toLowerCase();
-              if (lower.startsWith('.') || lower.startsWith('__macosx')) continue;
-              if (
-                lower.endsWith('.txt') ||
-                lower.endsWith('.md') ||
-                lower.endsWith('.markdown') ||
-                lower.endsWith('.text') ||
-                lower.endsWith('.epub') ||
-                lower.endsWith('.pdf')
-              ) {
-                const file = await entry.getFile();
-                if (file.size > 25) {
-                  Object.defineProperty(file, 'webkitRelativePath', {
-                    value: prefix ? `${prefix}/${file.name}` : `${handle.name}/${file.name}`,
-                    writable: true,
-                  });
-                  collectedFiles.push(file);
-                }
-              }
-            } else if (entry.kind === 'directory') {
-              if (!entry.name.startsWith('.')) {
-                await readDir(
-                  entry,
-                  prefix ? `${prefix}/${entry.name}` : `${handle.name}/${entry.name}`
-                );
-              }
-            }
-          }
-        }
-
-        await readDir(dirHandle);
-        if (collectedFiles.length > 0) {
-          onSelectFiles(collectedFiles, dirHandle.name);
-          return;
-        }
-      } catch (err: any) {
-        if (err.name === 'AbortError') return; // User closed picker
+    if (!/Android/i.test(navigator.userAgent)) {
+      const picked = await pickFolderViaDirectoryPicker();
+      if (picked?.aborted) return;
+      if (picked && picked.files.length > 0) {
+        onSelectFiles(picked.files, picked.folderName);
+        return;
       }
     }
 
@@ -231,15 +232,6 @@ export function ClosedTableView({
       }}
     >
       <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        accept=".txt,.md,.markdown,.pdf,.epub,.zip,text/plain,text/markdown,application/pdf,application/epub+zip,application/zip"
-        onChange={handleFileChange}
-        className="sr-only"
-        aria-label="Choose local files to bind into a book"
-      />
-      <input
         ref={multiFileInputRef}
         type="file"
         multiple
@@ -260,6 +252,30 @@ export function ClosedTableView({
         className="sr-only"
         aria-label="Choose a folder of text files to bind into a book"
       />
+
+      {onOpenProfile && (
+        <button
+          type="button"
+          onClick={onOpenProfile}
+          title="Library account & cloud sync"
+          aria-label="Open library account and sync status"
+          className="fixed top-3.5 right-4 sm:top-4 sm:right-6 z-30 inline-flex items-center gap-2 rounded-full border border-black/15 bg-[#F6F1E7]/90 px-3 py-1.5 font-hand-patrick text-xs text-[#2A231C] shadow-xs backdrop-blur-xs transition-opacity opacity-85 hover:opacity-100 cursor-pointer"
+        >
+          <span
+            aria-hidden="true"
+            className={`h-2 w-2 rounded-full ${
+              syncStatus === 'synced'
+                ? 'bg-emerald-600'
+                : syncStatus === 'syncing'
+                  ? 'bg-amber-500 animate-pulse'
+                  : syncStatus === 'error'
+                    ? 'bg-rose-600'
+                    : 'bg-stone-400'
+            }`}
+          />
+          <span>{profile && !profile.isGuest && profile.username ? `@${profile.username}` : 'Guest'}</span>
+        </button>
+      )}
 
       {/* PROPORTIONAL 3-ZONE DESK COMPOSITION ON PC & LAPTOP (>= 768px)
           Ensures uniform aspect ratio and keeps all resting volumes + Settings Book visible even under browser zoom! */}
@@ -868,21 +884,6 @@ export function ClosedTableView({
           >
             Backup library
           </button>
-          {layout.isDesktop && (
-            <>
-              <span aria-hidden="true" className="hidden sm:inline" style={{ color: lightSpec.tableInk, opacity: 0.4 }}>
-                ·
-              </span>
-              <button
-                type="button"
-                onClick={triggerFolderPicker}
-                className="inline-flex min-h-[44px] items-center justify-center px-3 py-2 font-hand-kalam text-sm underline decoration-dotted underline-offset-4 opacity-85 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7B5D3B]/60 rounded-xs"
-                style={{ color: lightSpec.tableInk }}
-              >
-                Import folder
-              </button>
-            </>
-          )}
           <span aria-hidden="true" className="hidden sm:inline" style={{ color: lightSpec.tableInk, opacity: 0.4 }}>
             ·
           </span>
@@ -917,15 +918,17 @@ export function ClosedTableView({
           role="dialog"
           aria-modal="true"
           aria-label="Bind multiple files together or keep separate"
-          className="fixed inset-0 z-40 flex items-center justify-center bg-black/25 px-4 backdrop-blur-[1px]"
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/25 px-4 backdrop-blur-[1px] overscroll-contain"
         >
           <div
-            className="relative w-full max-w-sm rounded-[2px] border border-[#C6BBA6] bg-[#F6F1E5] p-7 text-[#2A231C] shadow-2xl"
+            ref={pendingDialogRef}
+            tabIndex={-1}
+            className="relative w-full max-w-sm rounded-[2px] border border-[#C6BBA6] bg-[#F6F1E5] p-7 text-[#2A231C] shadow-2xl overscroll-contain focus:outline-none"
             style={{ transform: 'rotate(-0.8deg)' }}
           >
-            <p className="font-hand-kalam text-xl leading-snug">
+            <h1 className="font-hand-kalam text-xl leading-snug">
               These look like one volume. Bind them together?
-            </p>
+            </h1>
             <ul className="mt-3 space-y-1 border-y border-[#2A231C]/12 py-2.5 font-hand-patrick text-xs text-[#64594C]">
               {pendingPrompt.fileNames.slice(0, 5).map((name) => (
                 <li key={name} className="truncate">
@@ -971,15 +974,17 @@ export function ClosedTableView({
           role="dialog"
           aria-modal="true"
           aria-label="Handwritten library catalog"
-          className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 px-4"
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 px-4 overscroll-contain"
           onClick={() => setCatalogOpen(false)}
         >
           <div
-            className="ruled-notebook relative w-full max-w-md rounded-[3px] border border-[#BEB39F] bg-[#F5F0E4] p-7 text-[#2A231C] shadow-2xl"
+            ref={catalogDialogRef}
+            tabIndex={-1}
+            className="ruled-notebook relative w-full max-w-md rounded-[3px] border border-[#BEB39F] bg-[#F5F0E4] p-7 text-[#2A231C] shadow-2xl overscroll-contain focus:outline-none"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-4">
-              <h2 className="font-hand-kalam text-2xl">Volumes on this table</h2>
+              <h1 className="font-hand-kalam text-2xl">Volumes on this table</h1>
               <button
                 type="button"
                 onClick={() => setCatalogOpen(false)}
@@ -990,7 +995,7 @@ export function ClosedTableView({
               </button>
             </div>
 
-            <div className="mt-3">
+            <search className="mt-3 block">
               <label className="sr-only" htmlFor="catalog-search-input">
                 Filter volumes by title or author
               </label>
@@ -1000,9 +1005,9 @@ export function ClosedTableView({
                 value={catalogFilter}
                 onChange={(e) => setCatalogFilter(e.target.value)}
                 placeholder="Find a title…"
-                className="w-full border-b border-[#2A231C]/25 bg-transparent py-1 font-hand-kalam text-base placeholder:text-[#8A7F70] focus:border-[#7B5D3B] focus:outline-none"
+                className="w-full border-b border-[#2A231C]/25 bg-transparent py-1 font-hand-kalam text-base placeholder:text-[#8A7F70] focus:border-[#7B5D3B] focus-visible:outline-2 focus-visible:outline-offset-2"
               />
-            </div>
+            </search>
 
             <ul className="quiet-scroll mt-4 max-h-72 divide-y divide-[#2A231C]/10 overflow-y-auto pr-1">
               {filteredCatalog.map((vol) => (

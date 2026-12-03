@@ -16,6 +16,8 @@ import type {
   LightingMode,
   PaginatedPage,
   ReaderSettings,
+  SyncStatus,
+  UserProfile,
 } from '../types/book';
 
 interface OpenBookViewProps {
@@ -54,6 +56,10 @@ interface OpenBookViewProps {
   onPauseResumeSpeech: () => void;
   onStopSpeech: () => void;
   onDisableRestReminder: () => void;
+  profile?: UserProfile | null;
+  syncStatus?: SyncStatus;
+  onOpenProfile?: () => void;
+  shortcutsDisabled?: boolean;
 }
 
 export function OpenBookView({
@@ -92,6 +98,10 @@ export function OpenBookView({
   onPauseResumeSpeech,
   onStopSpeech,
   onDisableRestReminder,
+  profile,
+  syncStatus = 'idle',
+  onOpenProfile,
+  shortcutsDisabled = false,
 }: OpenBookViewProps) {
   const [viewport, setViewport] = useState({
     w: typeof window !== 'undefined' ? window.innerWidth : 1440,
@@ -117,6 +127,7 @@ export function OpenBookView({
   const prevPageIndexRef = useRef(currentPageIndex);
   const [zoomNotice, setZoomNotice] = useState<number | null>(null);
   const zoomNoticeTimerRef = useRef<number | null>(null);
+  const flipTimerRef = useRef<number | null>(null);
 
   const triggerZoomNotice = useCallback((newZoom: number) => {
     setZoomNotice(newZoom);
@@ -132,6 +143,9 @@ export function OpenBookView({
     return () => {
       if (zoomNoticeTimerRef.current) {
         window.clearTimeout(zoomNoticeTimerRef.current);
+      }
+      if (flipTimerRef.current) {
+        window.clearTimeout(flipTimerRef.current);
       }
     };
   }, []);
@@ -163,23 +177,26 @@ export function OpenBookView({
 
     // Watch for browser zoom changes (Ctrl +/-) which change devicePixelRatio
     let dprMatch: MediaQueryList | null = null;
+    const onDprChange = () => {
+      handleViewportChange();
+      bindDprWatcher();
+    };
     const bindDprWatcher = () => {
       if (typeof window === 'undefined') return;
+      if (dprMatch) {
+        dprMatch.removeEventListener('change', onDprChange);
+      }
       const dpr = window.devicePixelRatio || 1;
       dprMatch = window.matchMedia(`(resolution: ${dpr}dppx)`);
-      dprMatch.addEventListener(
-        'change',
-        () => {
-          handleViewportChange();
-          bindDprWatcher();
-        },
-        { once: true }
-      );
+      dprMatch.addEventListener('change', onDprChange, { once: true });
     };
     bindDprWatcher();
 
     return () => {
       window.removeEventListener('resize', handleViewportChange);
+      if (dprMatch) {
+        dprMatch.removeEventListener('change', onDprChange);
+      }
     };
   }, []);
 
@@ -251,8 +268,12 @@ export function OpenBookView({
   const triggerLeafFlip = useCallback(
     (dir: 'forward' | 'backward') => {
       if (settings.reducedMotion) return;
+      if (flipTimerRef.current) {
+        window.clearTimeout(flipTimerRef.current);
+      }
       setFlipLeaf((prev) => ({ dir, seq: (prev?.seq || 0) + 1 }));
-      window.setTimeout(() => {
+      flipTimerRef.current = window.setTimeout(() => {
+        flipTimerRef.current = null;
         setFlipLeaf((curr) => (curr ? null : curr));
       }, 370);
     },
@@ -419,6 +440,7 @@ export function OpenBookView({
   // Home: first page, End: last page, T: Table of Contents, [/]: prev/next chapter
   // +, =, z/Z (without Shift) zoom in; -, _, x/X, Shift+Z zoom out; 0 resets zoom to 1.0
   useEffect(() => {
+    if (shortcutsDisabled) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isEditable =
@@ -534,9 +556,11 @@ export function OpenBookView({
     onToggleLiveCameraBar,
     handleClose,
     onOpenBackCover,
+    onToggleReadAloud,
     settings.cameraZoom,
     onUpdateSettings,
     triggerZoomNotice,
+    shortcutsDisabled,
   ]);
 
   /**
@@ -696,6 +720,29 @@ export function OpenBookView({
               <span>📖</span>
               <span>Nav</span>
             </button>
+            {onOpenProfile && (
+              <button
+                type="button"
+                onClick={onOpenProfile}
+                title={`${profile && !profile.isGuest && profile.username ? `@${profile.username}` : 'Guest'} · ${syncStatus}`}
+                aria-label="Open library account and sync status"
+                className="relative flex min-h-[40px] min-w-[36px] items-center justify-center rounded-full px-2 py-1.5 hover:bg-black/8 transition-colors cursor-pointer touch-manipulation"
+              >
+                <span aria-hidden="true" className="text-xs">☁</span>
+                <span
+                  aria-hidden="true"
+                  className={`absolute top-2 right-1.5 h-2 w-2 rounded-full border border-[#F6F1E7] ${
+                    syncStatus === 'synced'
+                      ? 'bg-emerald-600'
+                      : syncStatus === 'syncing'
+                        ? 'bg-amber-500 animate-pulse'
+                        : syncStatus === 'error'
+                          ? 'bg-rose-600'
+                          : 'bg-stone-400'
+                  }`}
+                />
+              </button>
+            )}
           </div>
         ) : (
           <>
@@ -814,6 +861,32 @@ export function OpenBookView({
                 </button>
               </>
             )}
+            {onOpenProfile && (
+              <>
+                <span aria-hidden="true" className="opacity-30">|</span>
+                <button
+                  type="button"
+                  onClick={onOpenProfile}
+                  title={`${profile && !profile.isGuest && profile.username ? `@${profile.username}` : 'Guest'} · ${syncStatus}`}
+                  aria-label="Open library account and sync status"
+                  className="relative flex min-h-[40px] items-center justify-center gap-1.5 rounded-[3px] px-2.5 py-2 hover:bg-black/8 transition-colors cursor-pointer touch-manipulation whitespace-nowrap"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`h-2 w-2 rounded-full ${
+                      syncStatus === 'synced'
+                        ? 'bg-emerald-600'
+                        : syncStatus === 'syncing'
+                          ? 'bg-amber-500 animate-pulse'
+                          : syncStatus === 'error'
+                            ? 'bg-rose-600'
+                            : 'bg-stone-400'
+                    }`}
+                  />
+                  <span>{profile && !profile.isGuest && profile.username ? `@${profile.username}` : 'Sync'}</span>
+                </button>
+              </>
+            )}
             <span aria-hidden="true" className="opacity-30">|</span>
             <button
               type="button"
@@ -851,6 +924,13 @@ export function OpenBookView({
             height: `${metrics.outerHeight}px`,
             padding: `${metrics.coverPadY}px ${metrics.coverPadX}px`,
             backgroundColor: volume.identity.coverColor,
+            ...(effectiveMode === 'single'
+              ? (() => {
+                  const dir = activeSide === 'left' ? 'to right' : 'to left';
+                  const mask = `linear-gradient(${dir}, black 0%, black calc(50% + 36px), transparent calc(50% + 80px))`;
+                  return { maskImage: mask, WebkitMaskImage: mask };
+                })()
+              : {}),
             boxShadow: settings.reducedTexture
               ? '0 10px 28px rgba(0,0,0,0.22)'
               : `${lightSpec.bookShadow}, 0 10px 0 -4px ${volume.identity.spineColor}, inset 0 1px 0 rgba(255,255,255,0.14)`,
@@ -941,7 +1021,6 @@ export function OpenBookView({
                 <BookPageSheet
                   page={leftPage}
                   side="left"
-                  isFocusedSide={activeSide === 'left'}
                   volume={volume}
                   totalVolumesCount={totalVolumesCount}
                   settings={settings}
@@ -961,10 +1040,7 @@ export function OpenBookView({
                   onOpenBackCover={() => onOpenBackCover(false)}
                   onRemoveVolume={onRemoveVolume}
                   onEmptyReadingRoom={onEmptyReadingRoom}
-                  onJumpToToc={() => {
-                    setScrollY(0);
-                    onChangePageIndex(2);
-                  }}
+                  onJumpToToc={jumpToToc}
                   onStartReadAloud={onStartReadAloud}
                   onRecordChapter={onRecordChapter}
                   savedChapterIndices={savedChapterIndices}
@@ -978,7 +1054,6 @@ export function OpenBookView({
                 <BookPageSheet
                   page={rightPage}
                   side="right"
-                  isFocusedSide={activeSide === 'right'}
                   volume={volume}
                   totalVolumesCount={totalVolumesCount}
                   settings={settings}
@@ -998,10 +1073,7 @@ export function OpenBookView({
                   onOpenBackCover={() => onOpenBackCover(false)}
                   onRemoveVolume={onRemoveVolume}
                   onEmptyReadingRoom={onEmptyReadingRoom}
-                  onJumpToToc={() => {
-                    setScrollY(0);
-                    onChangePageIndex(2);
-                  }}
+                  onJumpToToc={jumpToToc}
                   onStartReadAloud={onStartReadAloud}
                   onRecordChapter={onRecordChapter}
                   savedChapterIndices={savedChapterIndices}
@@ -1301,10 +1373,10 @@ export function OpenBookView({
           <span className="font-hand-patrick text-[13.5px] font-medium tracking-wide">
             Camera Zoom: {Math.round(zoomNotice * 100)}%
           </span>
-          {zoomNotice >= 1.65 && (
+          {zoomNotice >= 2.4 && (
             <span className="ml-1.5 font-book-mono text-[10px] opacity-60">(max)</span>
           )}
-          {zoomNotice <= 0.7 && (
+          {zoomNotice <= 0.65 && (
             <span className="ml-1.5 font-book-mono text-[10px] opacity-60">(min)</span>
           )}
         </aside>

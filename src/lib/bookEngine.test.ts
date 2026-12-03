@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { splitIntoSentences } from './tts';
+import { splitIntoSentences, getProviderMaxChunkLength } from './tts';
 import { sliceTextIntoNaturalChunks } from './chapterRecorder';
 import { formatChapterFileName, sanitizeFileName } from './fileSystemStorage';
 import {
@@ -22,6 +22,7 @@ import {
   paginateBook,
   parseTextIntoBlocksAndSections,
   resolveCueToPageAndBlock,
+  resolvePageIndexForVolume,
   searchBook,
   shouldAskToBindTogether,
   sortRelatedFiles,
@@ -42,6 +43,7 @@ import {
   filterTextFiles,
   getFolderNameFromFiles,
   isSupportedBookFile,
+  resolveEpubHref,
 } from './fileImporter';
 
 test('generateBookIdentity is deterministic for the same title', () => {
@@ -231,7 +233,7 @@ test('defensive theme fallbacks protect against unknown or invalid keys', () => 
     paper: 'neon-pink' as any,
     environment: 'outer-space' as any,
   });
-  assert.equal(sanitized.lighting, 'daylight');
+  assert.equal(sanitized.lighting, 'warm-lamp');
   assert.equal(sanitized.paper, 'white-cotton');
   assert.equal(sanitized.environment, 'wooden-table');
 });
@@ -780,6 +782,137 @@ test('splitIntoSentences handles fallback regex without truncating decimals and 
     globalThis.Intl = origIntl;
   }
 });
+
+test('resolveCueToPageAndBlock maps cues across 3+ split chunks (-p3 and -n parts)', () => {
+  const pages = [
+    {
+      index: 0,
+      displayNumber: 1,
+      kind: 'content' as const,
+      sectionIndex: 0,
+      wordCount: 50,
+      blocks: [
+        { id: 'b-0-1-n0', kind: 'paragraph' as const, text: 'First norm zero. First norm one.', sectionIndex: 0 },
+      ],
+    },
+    {
+      index: 1,
+      displayNumber: 2,
+      kind: 'content' as const,
+      sectionIndex: 0,
+      wordCount: 50,
+      blocks: [
+        { id: 'b-0-1-n1-p1', kind: 'paragraph' as const, text: 'Second norm two.', sectionIndex: 0 },
+      ],
+    },
+    {
+      index: 2,
+      displayNumber: 3,
+      kind: 'content' as const,
+      sectionIndex: 0,
+      wordCount: 50,
+      blocks: [
+        { id: 'b-0-1-n1-p2', kind: 'paragraph' as const, text: 'Third norm three. Third norm four.', sectionIndex: 0 },
+        { id: 'b-0-2-p1', kind: 'paragraph' as const, text: 'Part one.', sectionIndex: 0 },
+      ],
+    },
+    {
+      index: 3,
+      displayNumber: 4,
+      kind: 'content' as const,
+      sectionIndex: 0,
+      wordCount: 50,
+      blocks: [
+        { id: 'b-0-2-p2', kind: 'paragraph' as const, text: 'Part two.', sectionIndex: 0 },
+        { id: 'b-0-2-p3', kind: 'paragraph' as const, text: 'Part three zero. Part three one.', sectionIndex: 0 },
+      ],
+    },
+  ];
+
+  assert.deepEqual(resolveCueToPageAndBlock(pages, { blockId: 'b-0-1', sentenceIndex: 2 }), {
+    pageIndex: 1,
+    blockId: 'b-0-1-n1-p1',
+    sentenceIndex: 0,
+  });
+  assert.deepEqual(resolveCueToPageAndBlock(pages, { blockId: 'b-0-1', sentenceIndex: 4 }), {
+    pageIndex: 2,
+    blockId: 'b-0-1-n1-p2',
+    sentenceIndex: 1,
+  });
+  assert.deepEqual(resolveCueToPageAndBlock(pages, { blockId: 'b-0-2', sentenceIndex: 3 }), {
+    pageIndex: 3,
+    blockId: 'b-0-2-p3',
+    sentenceIndex: 1,
+  });
+});
+
+test('resolveEpubHref decodes URL-encoded names and normalizes relative segments', () => {
+  assert.equal(resolveEpubHref('OEBPS/', 'Text/Chapter%2001.xhtml#toc'), 'OEBPS/Text/Chapter 01.xhtml');
+  assert.equal(resolveEpubHref('OEBPS/opf/', '../Text/Part%201.xhtml?v=2'), 'OEBPS/Text/Part 1.xhtml');
+  assert.equal(resolveEpubHref('OPS/', './intro%20page.html'), 'OPS/intro page.html');
+});
+
+test('getProviderMaxChunkLength and sliceTextIntoNaturalChunks respect groq limit', () => {
+  const groqMax = getProviderMaxChunkLength('groq');
+  assert.equal(groqMax, 180);
+  const longSentence = 'Word '.repeat(60).trim() + '.';
+  const chunks = sliceTextIntoNaturalChunks(longSentence, groqMax);
+  assert.ok(chunks.length >= 2);
+  for (const c of chunks) {
+    assert.ok(c.length <= groqMax);
+  }
+});
+
+test('resolvePageIndexForVolume preserves chapter block position across re-pagination', () => {
+  const longText = [
+    '# Chapter One',
+    'Paragraph one. '.repeat(40),
+    '# Chapter Two',
+    'Chapter two opening line. '.repeat(35),
+    '# Chapter Three',
+    'Chapter three opening line. '.repeat(35),
+  ].join('\n\n');
+
+  const doc = {
+    fileName: 'multi.md',
+    title: 'Multi Chapter',
+    text: longText,
+    meta: { name: 'multi.md', size: longText.length, type: 'text/markdown', importedAt: Date.now() },
+  };
+  const volume = buildVolumeFromDocs([doc], 'Multi Chapter');
+  assert.equal(volume.lastPageIndex, 0);
+
+  const smallPages = paginateBook(volume, {
+    pageMode: 'two-page',
+    pageFormat: 'notebook',
+    bookSize: 'a5-notebook',
+    writingSize: 'small',
+    writingHand: 'serif',
+    pageSpacing: 'natural',
+  });
+  const ch3Page = smallPages.find((p) =>
+    p.blocks?.some((b) => b.text.includes('Chapter Three'))
+  );
+  assert.ok(ch3Page && ch3Page.blocks && ch3Page.blocks.length > 0);
+  const anchorBlockId = ch3Page.blocks[0].id;
+
+  // Re-paginate with larger font & smaller pocket book size so page indices shift
+  const largePages = paginateBook(volume, {
+    pageMode: 'single',
+    pageFormat: 'novel',
+    bookSize: 'pocket-a6',
+    writingSize: 'large',
+    writingHand: 'serif',
+    pageSpacing: 'airy',
+  });
+  const resolved = resolvePageIndexForVolume(largePages, {
+    lastPageIndex: ch3Page.index,
+    lastBlockId: anchorBlockId,
+  });
+  assert.ok(largePages[resolved].blocks?.some((b) => b.id === anchorBlockId));
+  assert.notEqual(resolved, ch3Page.index);
+});
+
 
 
 

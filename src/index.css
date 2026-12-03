@@ -243,20 +243,29 @@
 }
 
 /* Custom thin unobtrusive scrollbars inside back-cover notes only */
-.quiet-scroll::-webkit-scrollbar {
-  width: 5px;
+.quiet-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(120, 110, 96, 0.28) transparent;
 }
-.quiet-scroll::-webkit-scrollbar-track {
-  background: transparent;
-}
-.quiet-scroll::-webkit-scrollbar-thumb {
-  background: rgba(120, 110, 96, 0.28);
-  border-radius: 3px;
+@supports not (scrollbar-color: auto) {
+  .quiet-scroll {
+    scrollbar-width: auto;
+  }
+  .quiet-scroll::-webkit-scrollbar {
+    width: 5px;
+  }
+  .quiet-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .quiet-scroll::-webkit-scrollbar-thumb {
+    background: rgba(120, 110, 96, 0.28);
+    border-radius: 3px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-turn-forward,
-  .animate-turn-backward {
+  .animate-leaf-forward,
+  .animate-leaf-backward {
     animation: pageCrossfade 160ms ease-out;
   }
 }

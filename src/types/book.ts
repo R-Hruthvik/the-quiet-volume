@@ -67,6 +67,16 @@ export interface SourceFileMeta {
   size: number;
   type: string;
   lastModified?: number;
+  storagePath?: string;
+}
+
+export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
+
+export interface UserProfile {
+  id: string;
+  username: string | null;
+  isGuest: boolean;
+  storageBytes: number;
 }
 
 export interface MarginNote {
@@ -96,6 +106,7 @@ export interface BookVolume {
   identity: BookIdentity;
   createdAt: number;
   lastOpenedAt: number;
+  updatedAt?: number;
   lastPageIndex: number;
   lastBlockId?: string;
   dogEaredPages: number[];

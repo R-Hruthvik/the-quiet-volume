@@ -16,7 +16,6 @@ import { getPaperSpec, type PaperSpec } from '../lib/lighting';
 interface BookPageSheetProps {
   page: PaginatedPage | null;
   side: 'left' | 'right';
-  isFocusedSide?: boolean;
   volume: BookVolume;
   totalVolumesCount: number;
   settings: ReaderSettings;
@@ -192,6 +191,7 @@ export function BookPageSheet({
 }: BookPageSheetProps) {
   const paper = rawPaper && rawPaper.pageBg ? rawPaper : getPaperSpec(rawPaper?.id || settings?.paper);
   const [editingBlockId, setEditingBlockId] = useState<string | null>(null);
+  const [editingNoteId, setEditingNoteId] = useState<string | undefined>(undefined);
   const [draftNote, setDraftNote] = useState('');
 
   const isNotebook = settings.pageFormat === 'notebook';
@@ -224,21 +224,22 @@ export function BookPageSheet({
     notesByBlock.set(n.blockId, arr);
   }
 
-  const openMarginEditor = (blockId: string) => {
-    const existing = notesByBlock.get(blockId)?.[0];
+  const openMarginEditor = (blockId: string, note?: MarginNote) => {
+    const existing = note ?? notesByBlock.get(blockId)?.[0];
     setEditingBlockId(blockId);
+    setEditingNoteId(existing?.id);
     setDraftNote(existing?.text || '');
   };
 
   const commitNote = (blockId: string) => {
-    const existing = notesByBlock.get(blockId)?.[0];
     const trimmed = draftNote.trim();
     if (trimmed) {
-      onAddOrUpdateNote(blockId, trimmed, existing?.id);
-    } else if (existing) {
-      onDeleteNote(existing.id);
+      onAddOrUpdateNote(blockId, trimmed, editingNoteId);
+    } else if (editingNoteId) {
+      onDeleteNote(editingNoteId);
     }
     setEditingBlockId(null);
+    setEditingNoteId(undefined);
     setDraftNote('');
   };
 
@@ -567,7 +568,7 @@ export function BookPageSheet({
                 )}
                 <button
                   type="button"
-                  onClick={() => openMarginEditor(block.id)}
+                  onClick={() => openMarginEditor(block.id, note)}
                   className="hover:opacity-100"
                 >
                   edit
@@ -634,13 +635,17 @@ export function BookPageSheet({
                 } else if (e.key === 'Escape') {
                   e.stopPropagation();
                   setEditingBlockId(null);
+                  setEditingNoteId(undefined);
                 }
               }}
             />
             <div className="mt-1 flex flex-wrap items-center justify-end gap-2 font-hand-patrick text-xs">
               <button
                 type="button"
-                onClick={() => setEditingBlockId(null)}
+                onClick={() => {
+                  setEditingBlockId(null);
+                  setEditingNoteId(undefined);
+                }}
                 className="inline-flex min-h-[36px] sm:min-h-[44px] items-center justify-center px-2.5 py-1.5 touch-manipulation cursor-pointer hover:opacity-100 opacity-80"
                 style={{ color: paper.pencilInk }}
               >

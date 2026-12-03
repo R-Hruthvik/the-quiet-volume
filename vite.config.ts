@@ -32,76 +32,120 @@ export default defineConfig(() => {
                   res.end(JSON.stringify({ error: 'Text is required' }));
                   return;
                 }
-                const deepgramKey = process.env.DEEPGRAM_API_KEY || '';
-                const elevenKey = process.env.ELEVENLABS_API_KEY || '';
+                const deepgramKey = (process.env.DEEPGRAM_API_KEY || '').replace(/^["']|["']$/g, '').trim();
+                const elevenKey = (process.env.ELEVENLABS_API_KEY || '').replace(/^["']|["']$/g, '').trim();
+                const groqKey = (process.env.GROQ_API_KEY || '').replace(/^["']|["']$/g, '').trim();
+                const fishKey = (process.env.FISH_AUDIO_API_KEY || process.env.FISH_AUDIO || '').replace(/^["']|["']$/g, '').trim();
 
-                if (provider === 'elevenlabs' && elevenKey) {
-                  const voiceId = voice || 'nPczCjzI2devNBz1zQrb';
-                  const payload = JSON.stringify({
-                    text,
-                    model_id: 'eleven_turbo_v2_5',
-                    voice_settings: { stability: 0.5, similarity_boost: 0.75 },
-                  });
+                const forward = (
+                  hostname: string,
+                  reqPath: string,
+                  headers: Record<string, string | number>,
+                  payload: string,
+                  contentType: string
+                ) => {
                   const upstream = https.request(
                     {
-                      hostname: 'api.elevenlabs.io',
+                      hostname,
                       port: 443,
-                      path: `/v1/text-to-speech/${voiceId}`,
+                      path: reqPath,
                       method: 'POST',
                       family: 4,
                       headers: {
-                        'xi-api-key': elevenKey,
                         'Content-Type': 'application/json',
                         'Content-Length': Buffer.byteLength(payload),
+                        ...headers,
                       },
                     },
                     (upRes) => {
+                      const isOk = (upRes.statusCode || 200) < 400;
                       res.writeHead(upRes.statusCode || 200, {
-                        'Content-Type': 'audio/mpeg',
+                        'Content-Type': isOk ? contentType : (upRes.headers['content-type'] || 'application/json'),
                         'Transfer-Encoding': 'chunked',
                       });
                       upRes.pipe(res);
                     }
                   );
                   upstream.on('error', (err) => {
-                    res.statusCode = 502;
-                    res.end(JSON.stringify({ error: err.message }));
+                    if (!res.headersSent) {
+                      res.statusCode = 502;
+                      res.end(JSON.stringify({ error: err.message }));
+                    }
                   });
                   upstream.write(payload);
                   upstream.end();
-                  return;
+                };
+
+                if (provider === 'fish') {
+                  if (!fishKey) {
+                    res.statusCode = 503;
+                    res.end(JSON.stringify({ error: 'Fish Audio API key not configured on server' }));
+                    return;
+                  }
+                  return forward(
+                    'api.fish.audio',
+                    '/v1/tts',
+                    { Authorization: `Bearer ${fishKey}` },
+                    JSON.stringify({ text, format: 'mp3', model: 's2.1-pro-free' }),
+                    'audio/mpeg'
+                  );
+                }
+
+                if (provider === 'elevenlabs') {
+                  if (!elevenKey) {
+                    res.statusCode = 503;
+                    res.end(JSON.stringify({ error: 'ElevenLabs API key not configured on server' }));
+                    return;
+                  }
+                  const voiceId = voice || 'nPczCjzI2devNBz1zQrb';
+                  return forward(
+                    'api.elevenlabs.io',
+                    `/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
+                    { 'xi-api-key': elevenKey },
+                    JSON.stringify({
+                      text,
+                      model_id: 'eleven_turbo_v2_5',
+                      voice_settings: { stability: 0.5, similarity_boost: 0.75 },
+                    }),
+                    'audio/mpeg'
+                  );
+                }
+
+                if (provider === 'groq') {
+                  if (!groqKey) {
+                    res.statusCode = 503;
+                    res.end(JSON.stringify({ error: 'Groq API key not configured on server' }));
+                    return;
+                  }
+                  const model = voice || 'canopylabs/orpheus-v1-english';
+                  return forward(
+                    'api.groq.com',
+                    '/openai/v1/audio/speech',
+                    { Authorization: `Bearer ${groqKey}` },
+                    JSON.stringify({
+                      model,
+                      input: text,
+                      voice: 'autumn',
+                      response_format: 'wav',
+                    }),
+                    'audio/wav'
+                  );
                 }
 
                 // Default / Primary: Deepgram Aura
+                if (!deepgramKey) {
+                  res.statusCode = 503;
+                  res.end(JSON.stringify({ error: 'Deepgram API key not configured on server' }));
+                  return;
+                }
                 const model = voice || 'aura-asteria-en';
-                const payload = JSON.stringify({ text });
-                const upstream = https.request(
-                  {
-                    hostname: 'api.deepgram.com',
-                    port: 443,
-                    path: `/v1/speak?model=${encodeURIComponent(model)}`,
-                    method: 'POST',
-                    family: 4,
-                    headers: {
-                      Authorization: `Token ${deepgramKey}`,
-                      'Content-Type': 'application/json',
-                      'Content-Length': Buffer.byteLength(payload),
-                    },
-                  },
-                  (upRes) => {
-                    res.writeHead(upRes.statusCode || 200, {
-                      'Content-Type': 'audio/mpeg',
-                      'Transfer-Encoding': 'chunked',
-                    });
-                    upRes.pipe(res);
-                  }
+                return forward(
+                  'api.deepgram.com',
+                  `/v1/speak?model=${encodeURIComponent(model)}`,
+                  { Authorization: `Token ${deepgramKey}` },
+                  JSON.stringify({ text }),
+                  'audio/mpeg'
                 );
-                upstream.on('error', (err) => {
-                  res.statusCode = 502;
-                  res.end(JSON.stringify({ error: err.message }));
-                });
-                upstream.write(payload);
-                upstream.end();
               } catch (err: any) {
                 res.statusCode = 400;
                 res.end(JSON.stringify({ error: err?.message || 'Invalid JSON' }));
