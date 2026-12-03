@@ -911,6 +911,10 @@ test('resolvePageIndexForVolume preserves chapter block position across re-pagin
   });
   assert.ok(largePages[resolved].blocks?.some((b) => b.id === anchorBlockId));
   assert.notEqual(resolved, ch3Page.index);
+
+  // Navigating to front-matter/TOC clears lastBlockId so resolvePageIndexForVolume lands on page 0 or 2
+  assert.equal(resolvePageIndexForVolume(largePages, { lastPageIndex: 0, lastBlockId: undefined }), 0);
+  assert.equal(resolvePageIndexForVolume(largePages, { lastPageIndex: 2, lastBlockId: undefined }), 2);
 });
 
 

@@ -628,7 +628,7 @@ export default function App() {
       persistActiveVolumeUpdate((vol) => ({
         ...vol,
         lastPageIndex: clamped,
-        lastBlockId: firstBlockId || vol.lastBlockId,
+        lastBlockId: firstBlockId,
         finishedAt: reachedEndpaper ? vol.finishedAt || Date.now() : vol.finishedAt,
       }));
     },
