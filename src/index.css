@@ -45,6 +45,7 @@
 
 /* Authentic matte cotton paper fiber grain (SVG fractal noise + micro fleck) */
 .texture-paper-grain {
+  contain: strict;
   background-image:
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'%3E%3Cfilter id='p'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23p)' opacity='0.068'/%3E%3C/svg%3E"),
     radial-gradient(rgba(90, 74, 54, 0.032) 0.8px, transparent 0),
@@ -54,6 +55,7 @@
 }
 
 .texture-paper-dark {
+  contain: strict;
   background-image:
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'%3E%3Cfilter id='p'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23p)' opacity='0.095'/%3E%3C/svg%3E");
   background-size: 220px 220px;
@@ -220,11 +222,15 @@
 .animate-leaf-forward {
   animation: leafFlipForward 360ms cubic-bezier(0.28, 0.08, 0.24, 1) forwards;
   transform-origin: left center;
+  will-change: transform, opacity;
+  backface-visibility: hidden;
 }
 
 .animate-leaf-backward {
   animation: leafFlipBackward 360ms cubic-bezier(0.28, 0.08, 0.24, 1) forwards;
   transform-origin: right center;
+  will-change: transform, opacity;
+  backface-visibility: hidden;
 }
 
 .animate-turn-reduced {

@@ -159,7 +159,7 @@ function getRulingClass(ruling: PaperRuling): string {
   }
 }
 
-export function BookPageSheet({
+export const BookPageSheet = React.memo(function BookPageSheet({
   page,
   side,
   volume,
@@ -935,4 +935,4 @@ export function BookPageSheet({
       </div>
     </section>
   );
-}
+});

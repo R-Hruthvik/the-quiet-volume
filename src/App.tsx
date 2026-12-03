@@ -354,7 +354,18 @@ export default function App() {
   const paginatedPages = useMemo(() => {
     if (!activeVolume) return [];
     return paginateBook(activeVolume, paginationConfig);
-  }, [activeVolume, paginationConfig]);
+    // Re-paginate only when book content or layout settings change, not on page turns/notes
+  }, [
+    activeVolume?.id,
+    activeVolume?.title,
+    activeVolume?.author,
+    activeVolume?.sections,
+    activeVolume?.blocks,
+    activeVolume?.sourceFiles,
+    activeVolume?.isCollection,
+    activeVolume?.ocrNote,
+    paginationConfig,
+  ]);
 
   const resolvedPageIndex = useMemo(() => {
     if (!activeVolume) return 0;
